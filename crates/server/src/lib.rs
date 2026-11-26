@@ -4,6 +4,7 @@ mod backend;
 mod bundlephobia;
 mod disk_cache;
 mod documents;
+pub mod limiter;
 mod lock;
 mod sizes;
 

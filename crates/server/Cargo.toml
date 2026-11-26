@@ -20,6 +20,6 @@ dirs.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["process", "io-util", "net"] }
+tokio = { workspace = true, features = ["process", "io-util", "net", "test-util"] }
 wiremock.workspace = true
 tempfile.workspace = true
