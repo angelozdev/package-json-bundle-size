@@ -3,6 +3,7 @@
 mod backend;
 mod bundlephobia;
 mod documents;
+mod lock;
 mod sizes;
 
 use tower_lsp_server::{LspService, Server};
@@ -18,7 +19,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// Reads `--api-url <url>`; any other argument is ignored.
+    /// Reads `--api-url <url>`; any other argument is ignored. Without it, the
+    /// API is `https://bundlephobia.com`.
+    #[must_use]
     pub fn from_args(mut args: impl Iterator<Item = String>) -> Config {
         let mut api_url = DEFAULT_API_URL.to_owned();
         while let Some(arg) = args.next() {

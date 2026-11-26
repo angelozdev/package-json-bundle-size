@@ -28,6 +28,9 @@ pub(crate) enum FetchError {
     /// The API answered 200 with something that is not a size; a later attempt
     /// may succeed.
     InvalidResponse,
+    /// The HTTP client could not be built at startup, so no request can be
+    /// made; the text is the reason.
+    ClientUnavailable(String),
 }
 
 impl fmt::Display for FetchError {
@@ -37,6 +40,9 @@ impl fmt::Display for FetchError {
             FetchError::RetryableStatus { status } => write!(f, "request failed (HTTP {status})"),
             FetchError::Request(err) => write!(f, "request failed ({err})"),
             FetchError::InvalidResponse => f.write_str("request failed (invalid response)"),
+            FetchError::ClientUnavailable(reason) => {
+                write!(f, "request failed (HTTP client unavailable: {reason})")
+            }
         }
     }
 }
@@ -47,37 +53,36 @@ impl std::error::Error for FetchError {
             FetchError::Request(err) => Some(err),
             FetchError::Unavailable { .. }
             | FetchError::RetryableStatus { .. }
-            | FetchError::InvalidResponse => None,
+            | FetchError::InvalidResponse
+            | FetchError::ClientUnavailable(_) => None,
         }
     }
 }
 
 /// HTTP client for bundlephobia's `/api/size` endpoint.
 pub(crate) struct Bundlephobia {
-    http: reqwest::Client,
+    http: Result<reqwest::Client, String>,
     size_url: String,
 }
 
 impl Bundlephobia {
+    /// A client for the API at `api_url`. If the HTTP client cannot be built,
+    /// every fetch fails with [`FetchError::ClientUnavailable`] instead of the
+    /// server stopping.
     pub(crate) fn new(api_url: &str) -> Bundlephobia {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_HEADER, HeaderValue::from_static(USER_NAME));
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .default_headers(headers)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .expect("build the HTTP client");
         Bundlephobia {
-            http,
+            http: build_http_client().map_err(|err| err.to_string()),
             size_url: format!("{}/api/size", api_url.trim_end_matches('/')),
         }
     }
 
     /// The minified + gzipped size, in bytes, of the queried package.
     pub(crate) async fn gzip_size(&self, query: &PackageQuery) -> Result<u64, FetchError> {
-        let response = self
+        let http = self
             .http
+            .as_ref()
+            .map_err(|reason| FetchError::ClientUnavailable(reason.clone()))?;
+        let response = http
             .get(&self.size_url)
             .query(&[("package", query.to_string())])
             .send()
@@ -89,8 +94,20 @@ impl Bundlephobia {
         }
         let body = response.bytes().await.map_err(FetchError::Request)?;
         let size: Value = serde_json::from_slice(&body).map_err(|_| FetchError::InvalidResponse)?;
-        size["gzip"].as_u64().ok_or(FetchError::InvalidResponse)
+        size.get("gzip")
+            .and_then(Value::as_u64)
+            .ok_or(FetchError::InvalidResponse)
     }
+}
+
+fn build_http_client() -> reqwest::Result<reqwest::Client> {
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_HEADER, HeaderValue::from_static(USER_NAME));
+    reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .default_headers(headers)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
 }
 
 fn error_for_status(status: StatusCode) -> FetchError {

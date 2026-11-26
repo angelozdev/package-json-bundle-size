@@ -15,6 +15,8 @@ use crate::bundlephobia::Bundlephobia;
 use crate::documents::{Documents, is_package_json};
 use crate::sizes::Sizes;
 
+/// The language server: tracks the open `package.json` documents and serves
+/// their size hints.
 pub(crate) struct Backend {
     documents: Documents,
     sizes: Arc<Sizes>,

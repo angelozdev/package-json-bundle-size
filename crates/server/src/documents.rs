@@ -6,6 +6,8 @@ use bundle_size_core::{
 };
 use tower_lsp_server::ls_types::Uri;
 
+use crate::lock::lock;
+
 /// Whether the server handles this document: a `file://` URI whose file name is
 /// exactly `package.json`.
 pub(crate) fn is_package_json(uri: &Uri) -> bool {
@@ -22,10 +24,10 @@ pub(crate) struct Documents {
 struct Document {
     /// The text as the editor last sent it, saved or not.
     text: String,
-    /// The query for each `(name, spec)` pair found in the text at the last
-    /// open or save whose text was valid JSON. A pair edited since has no
-    /// query, and so no hint, until the document is saved.
-    queries: HashMap<(String, String), PackageQuery>,
+    /// The query for each dependency, by name and then by spec, found in the
+    /// text at the last open or save whose text was valid JSON. A pair edited
+    /// since has no query, and so no hint, until the document is saved.
+    queries: HashMap<String, HashMap<String, PackageQuery>>,
 }
 
 impl Document {
@@ -45,17 +47,27 @@ impl Document {
         let Some(entries) = parse_dependency_entries(&self.text) else {
             return;
         };
-        self.queries = entries
-            .into_iter()
-            .filter_map(|DependencyEntry { name, spec, .. }| {
-                let query = package_query(&name, &spec, None)?;
-                Some(((name, spec), query))
-            })
-            .collect();
+        let mut queries: HashMap<String, HashMap<String, PackageQuery>> = HashMap::new();
+        for DependencyEntry { name, spec, .. } in entries {
+            if let Some(query) = package_query(&name, &spec, None) {
+                queries.entry(name).or_default().insert(spec, query);
+            }
+        }
+        self.queries = queries;
+    }
+
+    fn query_for(&self, entry: &DependencyEntry) -> Option<&PackageQuery> {
+        self.queries
+            .get(entry.name.as_str())?
+            .get(entry.spec.as_str())
     }
 
     fn needed(&self) -> Vec<PackageQuery> {
-        self.queries.values().cloned().collect()
+        self.queries
+            .values()
+            .flat_map(HashMap::values)
+            .cloned()
+            .collect()
     }
 }
 
@@ -64,17 +76,14 @@ impl Documents {
     pub(crate) fn open(&self, uri: Uri, text: String) -> Vec<PackageQuery> {
         let document = Document::new(text);
         let needed = document.needed();
-        self.open
-            .lock()
-            .expect("documents lock")
-            .insert(uri, document);
+        lock(&self.open).insert(uri, document);
         needed
     }
 
     /// Replaces the text of an open document. Its queries stay as they were
     /// until the next save.
     pub(crate) fn change(&self, uri: &Uri, text: String) {
-        if let Some(document) = self.open.lock().expect("documents lock").get_mut(uri) {
+        if let Some(document) = lock(&self.open).get_mut(uri) {
             document.text = text;
         }
     }
@@ -83,7 +92,7 @@ impl Documents {
     /// returns them; see [`Document::refresh_queries`] for text that does not
     /// parse. Empty if the document is not open.
     pub(crate) fn save(&self, uri: &Uri) -> Vec<PackageQuery> {
-        let mut open = self.open.lock().expect("documents lock");
+        let mut open = lock(&self.open);
         let Some(document) = open.get_mut(uri) else {
             return Vec::new();
         };
@@ -93,23 +102,20 @@ impl Documents {
 
     /// Forgets the document.
     pub(crate) fn close(&self, uri: &Uri) {
-        self.open.lock().expect("documents lock").remove(uri);
+        lock(&self.open).remove(uri);
     }
 
     /// The dependencies of an open document, in document order, each with its
     /// query. Empty if the document is not open.
     pub(crate) fn entries(&self, uri: &Uri) -> Vec<(DependencyEntry, PackageQuery)> {
-        let open = self.open.lock().expect("documents lock");
+        let open = lock(&self.open);
         let Some(document) = open.get(uri) else {
             return Vec::new();
         };
         dependency_entries(&document.text)
             .into_iter()
             .filter_map(|entry| {
-                let query = document
-                    .queries
-                    .get(&(entry.name.clone(), entry.spec.clone()))?
-                    .clone();
+                let query = document.query_for(&entry)?.clone();
                 Some((entry, query))
             })
             .collect()

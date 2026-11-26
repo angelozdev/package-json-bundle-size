@@ -6,7 +6,9 @@ use node_semver::{Range, Version};
 /// (`None` means the latest).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PackageQuery {
+    /// The package name, scope included: `react`, `@babel/core`.
     pub name: String,
+    /// The exact version to measure, or `None` for the latest.
     pub version: Option<String>,
 }
 
@@ -29,7 +31,31 @@ const ARCHIVE_SUFFIXES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 ///
 /// For an `npm:real-name@range` alias the query is for the real package. The
 /// version is the locked one when known, otherwise the minimum the range
-/// allows; dist-tags (`latest`, `next`) and wildcards ask for the latest.
+/// allows; dist-tags (`latest`, `next`) and wildcards ask for the latest. An
+/// alias without a package name (`npm:`) yields `None`.
+///
+/// # Examples
+///
+/// ```
+/// use bundle_size_core::{PackageQuery, package_query};
+///
+/// assert_eq!(
+///     package_query("lodash", "^4.17.21", None),
+///     Some(PackageQuery {
+///         name: "lodash".into(),
+///         version: Some("4.17.21".into()),
+///     })
+/// );
+///
+/// let locked = package_query("lodash", "^4.17.0", Some("4.17.21"));
+/// assert_eq!(locked.map(|query| query.to_string()), Some("lodash@4.17.21".into()));
+///
+/// let alias = package_query("left-pad", "npm:is-odd@^3.0.0", None);
+/// assert_eq!(alias.map(|query| query.name), Some("is-odd".into()));
+///
+/// assert_eq!(package_query("local", "workspace:*", None), None);
+/// ```
+#[must_use]
 pub fn package_query(name: &str, spec: &str, locked_version: Option<&str>) -> Option<PackageQuery> {
     let (name, range) = match spec.strip_prefix(ALIAS_PREFIX) {
         Some(alias_target) => split_alias_target(alias_target)?,

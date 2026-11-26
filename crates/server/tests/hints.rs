@@ -1,3 +1,10 @@
+//! The inlay hints the server shows for dependency sizes.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code: a failed assumption should abort the test"
+)]
+
 mod support;
 
 use support::{FakeApi, Hint, TestProject, TestServer};

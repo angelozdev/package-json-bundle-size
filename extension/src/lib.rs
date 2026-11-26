@@ -1,3 +1,6 @@
+//! Zed extension that launches the `package-json-bundle-size-lsp` language
+//! server for JSON files.
+
 use zed_extension_api as zed;
 
 const SERVER_NAME: &str = "package-json-bundle-size-lsp";
@@ -25,7 +28,15 @@ impl zed::Extension for BundleSizeExtension {
     }
 }
 
-zed::register_extension!(BundleSizeExtension);
+/// Holds the Zed registration. `register_extension!` generates an undocumented
+/// `pub` export, which is not public API of this cdylib, so it lives in a
+/// private module.
+mod registration {
+    use super::BundleSizeExtension;
+    use zed_extension_api as zed;
+
+    zed::register_extension!(BundleSizeExtension);
+}
 
 #[cfg(test)]
 mod tests {

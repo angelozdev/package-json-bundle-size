@@ -1,3 +1,5 @@
+//! Reading dependency entries and hint positions from package.json text.
+
 use bundle_size_core::{DependencyEntry, Position, dependency_entries, parse_dependency_entries};
 
 #[test]

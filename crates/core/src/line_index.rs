@@ -8,32 +8,35 @@ pub(crate) struct LineIndex<'a> {
 
 impl<'a> LineIndex<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
-        let bytes = text.as_bytes();
         let mut line_starts = vec![0];
-        for i in 0..bytes.len() {
-            if ends_line_at(bytes, i) {
-                line_starts.push(i + 1);
+        let mut chars = text.char_indices().peekable();
+        while let Some((index, current)) = chars.next() {
+            let next = chars.peek().map(|&(_, next)| next);
+            if ends_line(current, next) {
+                line_starts.push(index + 1);
             }
         }
         Self { text, line_starts }
     }
 
-    /// `offset` must be a char boundary inside the text.
-    pub(crate) fn position(&self, offset: usize) -> Position {
-        let line = self.line_starts.partition_point(|&start| start <= offset) - 1;
-        let character = self.text[self.line_starts[line]..offset]
-            .encode_utf16()
-            .count();
-        Position {
-            line: line as u32,
-            character: character as u32,
-        }
+    /// The position of `offset`, or `None` when it is not a char boundary
+    /// inside the text or the position does not fit in `u32`.
+    pub(crate) fn position(&self, offset: usize) -> Option<Position> {
+        let line = self
+            .line_starts
+            .partition_point(|&start| start <= offset)
+            .checked_sub(1)?;
+        let line_start = *self.line_starts.get(line)?;
+        let character = self.text.get(line_start..offset)?.encode_utf16().count();
+        Some(Position {
+            line: u32::try_from(line).ok()?,
+            character: u32::try_from(character).ok()?,
+        })
     }
 }
 
-/// Whether the byte at `index` ends a line by LSP rules: `\n`, `\r\n` (at
-/// its `\n`) or a lone `\r`.
-fn ends_line_at(bytes: &[u8], index: usize) -> bool {
-    let is_lone_carriage_return = bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n');
-    bytes[index] == b'\n' || is_lone_carriage_return
+/// Whether `current` ends a line by LSP rules: `\n`, the `\n` of `\r\n`, or a
+/// lone `\r`; `next` is the character after it, if any.
+fn ends_line(current: char, next: Option<char>) -> bool {
+    current == '\n' || (current == '\r' && next != Some('\n'))
 }

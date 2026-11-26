@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +7,7 @@ use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::MessageType;
 
 use crate::bundlephobia::{Bundlephobia, FetchError};
+use crate::lock::lock;
 
 /// What the session knows about one query.
 enum SizeState {
@@ -38,14 +38,15 @@ impl Sizes {
         }
     }
 
-    /// Whether the client accepts `workspace/inlayHint/refresh` requests.
+    /// Records whether the client accepts `workspace/inlayHint/refresh`
+    /// requests; until told otherwise, it does not.
     pub(crate) fn set_refresh_supported(&self, supported: bool) {
         self.refresh_supported.store(supported, Ordering::Relaxed);
     }
 
     /// The gzip size in bytes, if it has been fetched.
     pub(crate) fn gzip(&self, query: &PackageQuery) -> Option<u64> {
-        match self.states.lock().expect("sizes lock").get(query) {
+        match lock(&self.states).get(query) {
             Some(SizeState::Known(bytes)) => Some(*bytes),
             Some(SizeState::Pending | SizeState::Unavailable) | None => None,
         }
@@ -60,16 +61,13 @@ impl Sizes {
         let mut fresh = Vec::new();
         let mut any_known = false;
         {
-            let mut states = self.states.lock().expect("sizes lock");
+            let mut states = lock(&self.states);
             for query in queries {
-                match states.entry(query.clone()) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(SizeState::Pending);
-                        fresh.push(query);
-                    }
-                    Entry::Occupied(slot) => {
-                        any_known |= matches!(slot.get(), SizeState::Known(_));
-                    }
+                if let Some(state) = states.get(&query) {
+                    any_known |= matches!(state, SizeState::Known(_));
+                } else {
+                    states.insert(query.clone(), SizeState::Pending);
+                    fresh.push(query);
                 }
             }
         }
@@ -104,16 +102,17 @@ impl Sizes {
             FetchError::Unavailable { .. } => self.set(query, SizeState::Unavailable),
             FetchError::RetryableStatus { .. }
             | FetchError::Request(_)
-            | FetchError::InvalidResponse => self.forget(&query),
+            | FetchError::InvalidResponse
+            | FetchError::ClientUnavailable(_) => self.forget(&query),
         }
     }
 
     fn set(&self, query: PackageQuery, state: SizeState) {
-        self.states.lock().expect("sizes lock").insert(query, state);
+        lock(&self.states).insert(query, state);
     }
 
     fn forget(&self, query: &PackageQuery) {
-        self.states.lock().expect("sizes lock").remove(query);
+        lock(&self.states).remove(query);
     }
 
     async fn refresh_hints(&self) {

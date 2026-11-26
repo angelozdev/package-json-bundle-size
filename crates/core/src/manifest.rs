@@ -5,14 +5,18 @@ use crate::line_index::LineIndex;
 /// An LSP-style position: zero-based line, column in UTF-16 code units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
+    /// Zero-based line.
     pub line: u32,
+    /// Zero-based column, in UTF-16 code units.
     pub character: u32,
 }
 
 /// One entry of a package.json dependency section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyEntry {
+    /// The dependency name, as written in the section.
     pub name: String,
+    /// The version specifier, as written: a range, a dist-tag, a URL, ...
     pub spec: String,
     /// Where the size hint goes: right after the value, or after the comma
     /// that follows it.
@@ -27,9 +31,26 @@ const SECTIONS: [&str; 4] = [
     "optionalDependencies",
 ];
 
-/// Lists the string-valued entries of the four dependency sections, in
-/// document order. Invalid JSON, or a document without a root object, yields
-/// nothing; so does a section that is not an object.
+/// Lists the string-valued entries of the four dependency sections
+/// (`dependencies`, `devDependencies`, `peerDependencies` and
+/// `optionalDependencies`), in document order. Invalid JSON, or a document
+/// without a root object, yields nothing; so does a section that is not an
+/// object.
+///
+/// # Examples
+///
+/// ```
+/// use bundle_size_core::{Position, dependency_entries};
+///
+/// let manifest = "{\n  \"dependencies\": {\n    \"lodash\": \"^4.17.21\"\n  }\n}";
+/// let entries = dependency_entries(manifest);
+///
+/// assert_eq!(entries.len(), 1);
+/// assert_eq!(entries[0].name, "lodash");
+/// assert_eq!(entries[0].spec, "^4.17.21");
+/// assert_eq!(entries[0].hint_position, Position { line: 2, character: 24 });
+/// ```
+#[must_use]
 pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
     parse_dependency_entries(text).unwrap_or_default()
 }
@@ -37,6 +58,16 @@ pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
 /// Like [`dependency_entries`], but tells text that does not parse apart from
 /// a manifest with no dependencies: `None` when the text is not valid JSON or
 /// has no root object, `Some(vec![])` when it is valid and lists nothing.
+///
+/// # Examples
+///
+/// ```
+/// use bundle_size_core::parse_dependency_entries;
+///
+/// assert_eq!(parse_dependency_entries("{}"), Some(vec![]));
+/// assert_eq!(parse_dependency_entries("{ \"dependencies\": "), None);
+/// ```
+#[must_use]
 pub fn parse_dependency_entries(text: &str) -> Option<Vec<DependencyEntry>> {
     let parsed = parse_to_ast(text, &CollectOptions::default(), &ParseOptions::default()).ok()?;
     let root = parsed.value.as_ref()?.as_object()?;
@@ -53,7 +84,7 @@ pub fn parse_dependency_entries(text: &str) -> Option<Vec<DependencyEntry>> {
             Some(DependencyEntry {
                 name: prop.name.as_str().to_owned(),
                 spec: spec.value.to_string(),
-                hint_position: line_index.position(hint_offset(text, spec.end())),
+                hint_position: line_index.position(hint_offset(text, spec.end()))?,
             })
         })
         .collect();
@@ -64,9 +95,11 @@ pub fn parse_dependency_entries(text: &str) -> Option<Vec<DependencyEntry>> {
 /// that follows it on the same line (spaces and tabs may sit in between). A
 /// comma on a later line (leading-comma style) leaves the hint on the value's line.
 fn hint_offset(text: &str, value_end: usize) -> usize {
-    let rest = &text.as_bytes()[value_end..];
-    match rest.iter().position(|byte| !matches!(byte, b' ' | b'\t')) {
-        Some(skipped) if rest[skipped] == b',' => value_end + skipped + 1,
-        _ => value_end,
+    let rest = text.get(value_end..).unwrap_or_default();
+    let after_blanks = rest.trim_start_matches([' ', '\t']);
+    if after_blanks.starts_with(',') {
+        value_end + (rest.len() - after_blanks.len()) + 1
+    } else {
+        value_end
     }
 }

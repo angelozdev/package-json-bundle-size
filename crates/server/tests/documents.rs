@@ -1,3 +1,10 @@
+//! How the server follows the lifecycle of open package.json documents.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code: a failed assumption should abort the test"
+)]
+
 mod support;
 
 use std::path::Path;

@@ -1,3 +1,5 @@
+//! Which package and version a dependency specifier asks bundlephobia for.
+
 use bundle_size_core::{PackageQuery, package_query};
 
 #[test]

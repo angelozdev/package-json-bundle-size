@@ -5,7 +5,7 @@
 //! Each test binary compiles this module on its own and uses only a part of
 //! it, hence the `dead_code` allowance.
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses only part of the harness")]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -32,15 +32,18 @@ const REFRESH_METHOD: &str = "workspace/inlayHint/refresh";
 
 /// An inlay hint as seen by the client.
 #[derive(Debug, PartialEq)]
-pub struct Hint {
-    pub line: u32,
-    pub character: u32,
-    pub label: String,
+pub(crate) struct Hint {
+    pub(crate) line: u32,
+    pub(crate) character: u32,
+    pub(crate) label: String,
 }
 
 impl Hint {
     fn from_json(hint: &Value) -> Hint {
-        let number = |value: &Value| value.as_u64().expect("position is a number") as u32;
+        let number = |value: &Value| {
+            u32::try_from(value.as_u64().expect("position is a number"))
+                .expect("position fits in u32")
+        };
         Hint {
             line: number(&hint["position"]["line"]),
             character: number(&hint["position"]["character"]),
@@ -53,23 +56,23 @@ impl Hint {
 }
 
 /// A throwaway project directory, deleted on drop.
-pub struct TestProject {
+pub(crate) struct TestProject {
     dir: TempDir,
 }
 
 impl TestProject {
-    pub fn new() -> TestProject {
+    pub(crate) fn new() -> TestProject {
         TestProject {
             dir: TempDir::new().expect("create temp project dir"),
         }
     }
 
-    pub fn root(&self) -> &Path {
+    pub(crate) fn root(&self) -> &Path {
         self.dir.path()
     }
 
     /// Writes `contents` to `rel` (relative to the root), creating directories.
-    pub fn write(&self, rel: &str, contents: &str) -> PathBuf {
+    pub(crate) fn write(&self, rel: &str, contents: &str) -> PathBuf {
         let path = self.root().join(rel);
         std::fs::create_dir_all(path.parent().expect("file has a parent dir"))
             .expect("create parent dirs");
@@ -79,14 +82,14 @@ impl TestProject {
 }
 
 /// A fake bundlephobia: an HTTP server on 127.0.0.1 that records requests.
-pub struct FakeApi {
-    pub server: MockServer,
+pub(crate) struct FakeApi {
+    pub(crate) server: MockServer,
 }
 
 impl FakeApi {
     /// Answers `GET /api/size` with `{"gzip": n, "size": n}` for the listed
     /// `package` values (like `lodash@4.17.21`) and 404 for any other.
-    pub async fn with_sizes(sizes: &[(&str, u64)]) -> FakeApi {
+    pub(crate) async fn with_sizes(sizes: &[(&str, u64)]) -> FakeApi {
         let sizes: HashMap<String, u64> = sizes
             .iter()
             .map(|&(package, bytes)| (package.to_owned(), bytes))
@@ -114,18 +117,18 @@ impl FakeApi {
     }
 
     /// No mocks: the test mounts its own on `.server`.
-    pub async fn empty() -> FakeApi {
+    pub(crate) async fn empty() -> FakeApi {
         FakeApi {
             server: MockServer::start().await,
         }
     }
 
-    pub fn uri(&self) -> String {
+    pub(crate) fn uri(&self) -> String {
         self.server.uri()
     }
 
     /// The `package` parameter of every request received, in arrival order.
-    pub async fn requested(&self) -> Vec<String> {
+    pub(crate) async fn requested(&self) -> Vec<String> {
         self.server
             .received_requests()
             .await
@@ -137,7 +140,7 @@ impl FakeApi {
 }
 
 /// The `package` query parameter of a request to the fake API.
-pub fn package_param(request: &Request) -> Option<String> {
+pub(crate) fn package_param(request: &Request) -> Option<String> {
     request
         .url
         .query_pairs()
@@ -158,7 +161,7 @@ struct Shared {
 /// stdio. A background task reads its output: it answers the server's own
 /// requests with `null`, routes responses to their callers by id and stores
 /// notifications.
-pub struct TestServer {
+pub(crate) struct TestServer {
     child: Child,
     stdin: Arc<AsyncMutex<ChildStdin>>,
     shared: Arc<Shared>,
@@ -170,7 +173,7 @@ impl TestServer {
     /// Spawns the server pointed at `api_url` and performs the LSP handshake
     /// with `workspace_root` as the only workspace folder, advertising support
     /// for inlay hint refresh.
-    pub async fn start(api_url: &str, workspace_root: &Path) -> TestServer {
+    pub(crate) async fn start(api_url: &str, workspace_root: &Path) -> TestServer {
         let mut child = Command::new(env!("CARGO_BIN_EXE_package-json-bundle-size-lsp"))
             .args(["--api-url", api_url])
             .stdin(Stdio::piped())
@@ -211,14 +214,14 @@ impl TestServer {
     }
 
     /// Sends `textDocument/didOpen` with the file's current text from disk.
-    pub async fn open(&mut self, path: &Path) {
+    pub(crate) async fn open(&mut self, path: &Path) {
         let text = std::fs::read_to_string(path).expect("read file to open");
         self.open_text(path, &text).await;
     }
 
     /// Sends `textDocument/didOpen` with the given text; nothing is read from
     /// disk, so `path` need not exist.
-    pub async fn open_text(&mut self, path: &Path, text: &str) {
+    pub(crate) async fn open_text(&mut self, path: &Path, text: &str) {
         let version = self.next_version();
         self.notify(
             "textDocument/didOpen",
@@ -236,7 +239,7 @@ impl TestServer {
 
     /// Sends `textDocument/didChange` replacing the whole text (full sync),
     /// like an unsaved edit in the editor: nothing is written to disk.
-    pub async fn change(&mut self, path: &Path, new_text: &str) {
+    pub(crate) async fn change(&mut self, path: &Path, new_text: &str) {
         let version = self.next_version();
         self.notify(
             "textDocument/didChange",
@@ -249,7 +252,7 @@ impl TestServer {
     }
 
     /// Sends `textDocument/didSave`, without the text.
-    pub async fn save(&mut self, path: &Path) {
+    pub(crate) async fn save(&mut self, path: &Path) {
         self.notify(
             "textDocument/didSave",
             json!({ "textDocument": { "uri": file_uri(path) } }),
@@ -258,7 +261,7 @@ impl TestServer {
     }
 
     /// Sends `textDocument/didClose`.
-    pub async fn close(&mut self, path: &Path) {
+    pub(crate) async fn close(&mut self, path: &Path) {
         self.notify(
             "textDocument/didClose",
             json!({ "textDocument": { "uri": file_uri(path) } }),
@@ -267,7 +270,7 @@ impl TestServer {
     }
 
     /// Asks once for the hints of the whole document.
-    pub async fn inlay_hints(&mut self, path: &Path) -> Vec<Hint> {
+    pub(crate) async fn inlay_hints(&mut self, path: &Path) -> Vec<Hint> {
         let result = self
             .request(
                 "textDocument/inlayHint",
@@ -287,7 +290,7 @@ impl TestServer {
     }
 
     /// Asks every 50 ms until the document has at least `n` hints.
-    pub async fn wait_for_hints(&mut self, path: &Path, n: usize) -> Vec<Hint> {
+    pub(crate) async fn wait_for_hints(&mut self, path: &Path, n: usize) -> Vec<Hint> {
         let what = format!("{n} hint(s) in {}", path.display());
         eventually(&what, async || {
             let hints = self.inlay_hints(path).await;
@@ -301,7 +304,7 @@ impl TestServer {
     }
 
     /// Waits for a `window/logMessage` containing `needle` and returns its text.
-    pub async fn wait_for_log(&self, needle: &str) -> String {
+    pub(crate) async fn wait_for_log(&self, needle: &str) -> String {
         let what = format!("a window/logMessage containing {needle:?}");
         eventually(&what, async || {
             let logs = self.log_messages();
@@ -314,14 +317,14 @@ impl TestServer {
     }
 
     /// How many `workspace/inlayHint/refresh` requests the server has sent.
-    pub fn refresh_requests(&self) -> usize {
+    pub(crate) fn refresh_requests(&self) -> usize {
         self.shared.refresh_requests.load(Ordering::SeqCst)
     }
 
     /// Waits until the server has sent at least `n` `workspace/inlayHint/refresh`
     /// requests. A hint can be stored before its refresh request reaches the
     /// harness, so asserting `refresh_requests()` right after a hint is racy.
-    pub async fn wait_for_refresh(&self, n: usize) {
+    pub(crate) async fn wait_for_refresh(&self, n: usize) {
         let what = format!("{n} {REFRESH_METHOD} request(s)");
         eventually(&what, async || {
             let seen = self.refresh_requests();
@@ -331,11 +334,11 @@ impl TestServer {
                 Err(format!("{seen} so far"))
             }
         })
-        .await
+        .await;
     }
 
     /// Every notification received from the server with this method.
-    pub fn notifications(&self, method: &str) -> Vec<Value> {
+    pub(crate) fn notifications(&self, method: &str) -> Vec<Value> {
         self.shared
             .notifications
             .lock()
@@ -347,7 +350,7 @@ impl TestServer {
     }
 
     /// Sends `shutdown` and `exit`, then waits for the process to terminate.
-    pub async fn shutdown(mut self) {
+    pub(crate) async fn shutdown(mut self) {
         self.request("shutdown", Value::Null).await;
         self.notify("exit", Value::Null).await;
         let status = tokio::time::timeout(WAIT, self.child.wait())

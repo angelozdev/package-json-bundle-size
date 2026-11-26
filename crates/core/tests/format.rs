@@ -1,3 +1,5 @@
+//! Formatting of byte counts as bundlephobia labels.
+
 use bundle_size_core::format_size;
 
 #[test]
@@ -26,10 +28,10 @@ fn whole_numbers_have_no_trailing_zero_decimal() {
 #[test]
 fn kb_values_keep_one_decimal() {
     assert_eq!(format_size(25788), "25.2 kB");
-    assert_eq!(format_size(294470), "287.6 kB");
+    assert_eq!(format_size(294_470), "287.6 kB");
 }
 
 #[test]
 fn a_million_bytes_switches_to_mb_and_divides_by_1024_squared() {
-    assert_eq!(format_size(1189560), "1.1 MB");
+    assert_eq!(format_size(1_189_560), "1.1 MB");
 }
