@@ -7,13 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[lib]
-name = "package_json_bundle_size_lsp"
-
-[[bin]]
-name = "package-json-bundle-size-lsp"
-path = "src/main.rs"
-
 [dependencies]
 bundle-size-core = { path = "../core" }
 tower-lsp-server.workspace = true

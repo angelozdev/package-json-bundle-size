@@ -1,0 +1,439 @@
+//! Integration-test harness shared by every test binary of this crate: a fake
+//! bundlephobia API, a temporary project directory, and a driver that talks LSP
+//! over stdio to the real language server process.
+
+// Each test binary compiles this module on its own and uses only a part of it.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tower_lsp_server::ls_types::Uri;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+/// How long to wait for the server before a test gives up.
+const WAIT: Duration = Duration::from_secs(10);
+/// How often the `wait_for_*` helpers look again.
+const POLL: Duration = Duration::from_millis(50);
+
+const REFRESH_METHOD: &str = "workspace/inlayHint/refresh";
+
+/// An inlay hint as seen by the client.
+#[derive(Debug, PartialEq)]
+pub struct Hint {
+    pub line: u32,
+    pub character: u32,
+    pub label: String,
+}
+
+impl Hint {
+    fn from_json(hint: &Value) -> Hint {
+        let number = |value: &Value| value.as_u64().expect("position is a number") as u32;
+        Hint {
+            line: number(&hint["position"]["line"]),
+            character: number(&hint["position"]["character"]),
+            label: hint["label"]
+                .as_str()
+                .expect("hint label is a string")
+                .to_owned(),
+        }
+    }
+}
+
+/// A throwaway project directory, deleted on drop.
+pub struct TestProject {
+    dir: TempDir,
+}
+
+impl TestProject {
+    pub fn new() -> TestProject {
+        TestProject {
+            dir: TempDir::new().expect("create temp project dir"),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Writes `contents` to `rel` (relative to the root), creating directories.
+    pub fn write(&self, rel: &str, contents: &str) -> PathBuf {
+        let path = self.root().join(rel);
+        std::fs::create_dir_all(path.parent().expect("file has a parent dir"))
+            .expect("create parent dirs");
+        std::fs::write(&path, contents).expect("write file");
+        path
+    }
+}
+
+/// A fake bundlephobia: an HTTP server on 127.0.0.1 that records requests.
+pub struct FakeApi {
+    pub server: MockServer,
+}
+
+impl FakeApi {
+    /// Answers `GET /api/size` with `{"gzip": n, "size": n}` for the listed
+    /// `package` values (like `lodash@4.17.21`) and 404 for any other.
+    pub async fn with_sizes(sizes: &[(&str, u64)]) -> FakeApi {
+        let sizes: HashMap<String, u64> = sizes
+            .iter()
+            .map(|&(package, bytes)| (package.to_owned(), bytes))
+            .collect();
+        let api = FakeApi::empty().await;
+        Mock::given(method("GET"))
+            .and(path("/api/size"))
+            .respond_with(move |request: &Request| {
+                let package = package_param(request).unwrap_or_default();
+                match sizes.get(&package) {
+                    Some(&bytes) => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "gzip": bytes, "size": bytes })),
+                    None => ResponseTemplate::new(404).set_body_json(json!({
+                        "error": {
+                            "code": "PackageNotFoundError",
+                            "message": format!("The package {package} could not be found"),
+                            "details": {},
+                        }
+                    })),
+                }
+            })
+            .mount(&api.server)
+            .await;
+        api
+    }
+
+    /// No mocks: the test mounts its own on `.server`.
+    pub async fn empty() -> FakeApi {
+        FakeApi {
+            server: MockServer::start().await,
+        }
+    }
+
+    pub fn uri(&self) -> String {
+        self.server.uri()
+    }
+
+    /// The `package` parameter of every request received, in arrival order.
+    pub async fn requested(&self) -> Vec<String> {
+        self.server
+            .received_requests()
+            .await
+            .expect("request recording is enabled")
+            .iter()
+            .filter_map(package_param)
+            .collect()
+    }
+}
+
+fn package_param(request: &Request) -> Option<String> {
+    request
+        .url
+        .query_pairs()
+        .find(|(key, _)| key == "package")
+        .map(|(_, value)| value.into_owned())
+}
+
+/// What the background reader collects from the server's output.
+#[derive(Default)]
+struct Shared {
+    /// Responses still awaited, by request id.
+    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    notifications: Mutex<Vec<Value>>,
+    refresh_requests: AtomicUsize,
+}
+
+/// The language server binary, running as a child process and spoken to over
+/// stdio. A background task reads its output: it answers the server's own
+/// requests with `null`, routes responses to their callers by id and stores
+/// notifications.
+pub struct TestServer {
+    child: Child,
+    stdin: Arc<AsyncMutex<ChildStdin>>,
+    shared: Arc<Shared>,
+    next_id: u64,
+}
+
+impl TestServer {
+    /// Spawns the server pointed at `api_url` and performs the LSP handshake
+    /// with `workspace_root` as the only workspace folder, advertising support
+    /// for inlay hint refresh.
+    pub async fn start(api_url: &str, workspace_root: &Path) -> TestServer {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_package-json-bundle-size-lsp"))
+            .args(["--api-url", api_url])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn language server");
+        let stdin = Arc::new(AsyncMutex::new(child.stdin.take().expect("piped stdin")));
+        let stdout = child.stdout.take().expect("piped stdout");
+        let shared = Arc::new(Shared::default());
+        tokio::spawn(read_loop(
+            BufReader::new(stdout),
+            Arc::clone(&shared),
+            Arc::clone(&stdin),
+        ));
+
+        let mut server = TestServer {
+            child,
+            stdin,
+            shared,
+            next_id: 1,
+        };
+        server
+            .request(
+                "initialize",
+                json!({
+                    "processId": std::process::id(),
+                    "rootUri": null,
+                    "workspaceFolders": [{ "uri": file_uri(workspace_root), "name": "test" }],
+                    "capabilities": { "workspace": { "inlayHint": { "refreshSupport": true } } },
+                }),
+            )
+            .await;
+        server.notify("initialized", json!({})).await;
+        server
+    }
+
+    /// Sends `textDocument/didOpen` with the file's current text from disk.
+    pub async fn open(&mut self, path: &Path) {
+        let text = std::fs::read_to_string(path).expect("read file to open");
+        self.notify(
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": file_uri(path),
+                    "languageId": "json",
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        )
+        .await;
+    }
+
+    /// Asks once for the hints of the whole document.
+    pub async fn inlay_hints(&mut self, path: &Path) -> Vec<Hint> {
+        let result = self
+            .request(
+                "textDocument/inlayHint",
+                json!({
+                    "textDocument": { "uri": file_uri(path) },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 100_000, "character": 0 },
+                    },
+                }),
+            )
+            .await;
+        result
+            .as_array()
+            .map(|hints| hints.iter().map(Hint::from_json).collect())
+            .unwrap_or_default()
+    }
+
+    /// Asks every 50 ms until the document has at least `n` hints.
+    pub async fn wait_for_hints(&mut self, path: &Path, n: usize) -> Vec<Hint> {
+        let what = format!("{n} hint(s) in {}", path.display());
+        eventually(&what, async || {
+            let hints = self.inlay_hints(path).await;
+            if hints.len() >= n {
+                Ok(hints)
+            } else {
+                Err(format!("{hints:?}"))
+            }
+        })
+        .await
+    }
+
+    /// Waits for a `window/logMessage` containing `needle` and returns its text.
+    pub async fn wait_for_log(&self, needle: &str) -> String {
+        let what = format!("a window/logMessage containing {needle:?}");
+        eventually(&what, async || {
+            let logs = self.log_messages();
+            match logs.iter().find(|message| message.contains(needle)) {
+                Some(message) => Ok(message.clone()),
+                None => Err(format!("{logs:#?}")),
+            }
+        })
+        .await
+    }
+
+    /// How many `workspace/inlayHint/refresh` requests the server has sent.
+    pub fn refresh_requests(&self) -> usize {
+        self.shared.refresh_requests.load(Ordering::SeqCst)
+    }
+
+    /// Every notification received from the server with this method.
+    pub fn notifications(&self, method: &str) -> Vec<Value> {
+        self.shared
+            .notifications
+            .lock()
+            .expect("notifications lock")
+            .iter()
+            .filter(|notification| notification["method"] == method)
+            .cloned()
+            .collect()
+    }
+
+    /// Sends `shutdown` and `exit`, then waits for the process to terminate.
+    pub async fn shutdown(mut self) {
+        self.request("shutdown", Value::Null).await;
+        self.notify("exit", Value::Null).await;
+        let status = tokio::time::timeout(WAIT, self.child.wait())
+            .await
+            .expect("server did not exit in time")
+            .expect("wait for server");
+        assert!(status.success(), "server exited with {status}");
+    }
+
+    fn log_messages(&self) -> Vec<String> {
+        self.notifications("window/logMessage")
+            .iter()
+            .filter_map(|log| log["params"]["message"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Sends a request and returns its `result`; panics on an error response.
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (reply, response) = oneshot::channel();
+        self.shared
+            .pending
+            .lock()
+            .expect("pending lock")
+            .insert(id, reply);
+        self.send(message(Some(id), method, params)).await;
+
+        let mut response = tokio::time::timeout(WAIT, response)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the {method} response"))
+            .unwrap_or_else(|_| panic!("server closed its output before answering {method}"));
+        if let Some(error) = response.get("error") {
+            panic!("{method} failed: {error}");
+        }
+        response["result"].take()
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) {
+        self.send(message(None, method, params)).await;
+    }
+
+    async fn send(&mut self, message: Value) {
+        send(&self.stdin, &message)
+            .await
+            .expect("write to server stdin");
+    }
+}
+
+/// A JSON-RPC request (with `id`) or notification (without). `null` params are left out.
+fn message(id: Option<u64>, method: &str, params: Value) -> Value {
+    let mut message = json!({ "jsonrpc": "2.0", "method": method });
+    if let Some(id) = id {
+        message["id"] = json!(id);
+    }
+    if !params.is_null() {
+        message["params"] = params;
+    }
+    message
+}
+
+fn file_uri(path: &Path) -> String {
+    Uri::from_file_path(path)
+        .expect("absolute path")
+        .to_string()
+}
+
+/// Retries `attempt` every `POLL` until it returns `Ok`; after `WAIT`, panics
+/// with the last `Err`.
+async fn eventually<T>(what: &str, mut attempt: impl AsyncFnMut() -> Result<T, String>) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match attempt().await {
+            Ok(value) => return value,
+            Err(last_seen) if Instant::now() >= deadline => {
+                panic!("timed out after {WAIT:?} waiting for {what}; last seen: {last_seen}")
+            }
+            Err(_) => tokio::time::sleep(POLL).await,
+        }
+    }
+}
+
+/// Writes one message with `Content-Length` framing.
+async fn send(stdin: &AsyncMutex<ChildStdin>, message: &Value) -> std::io::Result<()> {
+    let body = message.to_string();
+    let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+    let mut stdin = stdin.lock().await;
+    stdin.write_all(frame.as_bytes()).await?;
+    stdin.flush().await
+}
+
+/// Reads one `Content-Length`-framed message; `None` once the stream ends.
+async fn read_message(stdout: &mut BufReader<ChildStdout>) -> Option<Value> {
+    let mut content_length = None;
+    loop {
+        let mut line = String::new();
+        if stdout.read_line(&mut line).await.ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some(length) = line.strip_prefix("Content-Length:") {
+            content_length = length.trim().parse().ok();
+        }
+    }
+    let mut body = vec![0; content_length?];
+    stdout.read_exact(&mut body).await.ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+async fn read_loop(
+    mut stdout: BufReader<ChildStdout>,
+    shared: Arc<Shared>,
+    stdin: Arc<AsyncMutex<ChildStdin>>,
+) {
+    while let Some(message) = read_message(&mut stdout).await {
+        let method = message.get("method").and_then(Value::as_str);
+        match (method, message.get("id")) {
+            // A request from the server: count refreshes, answer `null`.
+            (Some(method), Some(id)) => {
+                if method == REFRESH_METHOD {
+                    shared.refresh_requests.fetch_add(1, Ordering::SeqCst);
+                }
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": null });
+                // A failed write means the server is gone; the loop ends on EOF.
+                let _ = send(&stdin, &reply).await;
+            }
+            (Some(_), None) => shared
+                .notifications
+                .lock()
+                .expect("notifications lock")
+                .push(message),
+            // A response to one of our requests.
+            (None, Some(id)) => {
+                let reply = id
+                    .as_u64()
+                    .and_then(|id| shared.pending.lock().expect("pending lock").remove(&id));
+                if let Some(reply) = reply {
+                    let _ = reply.send(message);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    // The server is gone: dropping the senders wakes up whoever is waiting.
+    shared.pending.lock().expect("pending lock").clear();
+}
