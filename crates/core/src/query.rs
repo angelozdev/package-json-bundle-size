@@ -32,7 +32,7 @@ const ARCHIVE_SUFFIXES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 /// allows; dist-tags (`latest`, `next`) and wildcards ask for the latest.
 pub fn package_query(name: &str, spec: &str, locked_version: Option<&str>) -> Option<PackageQuery> {
     let (name, range) = match spec.strip_prefix(ALIAS_PREFIX) {
-        Some(alias_target) => split_alias_target(alias_target),
+        Some(alias_target) => split_alias_target(alias_target)?,
         None => (name, spec),
     };
     if !is_registry_range(range) {
@@ -46,13 +46,15 @@ pub fn package_query(name: &str, spec: &str, locked_version: Option<&str>) -> Op
     })
 }
 
-/// Splits `name@range` at the last `@` that is not the scope marker at
-/// position 0; without one, the range is empty.
-fn split_alias_target(alias_target: &str) -> (&str, &str) {
-    match alias_target.rfind('@').filter(|&at| at > 0) {
-        Some(at) => (&alias_target[..at], &alias_target[at + 1..]),
-        None => (alias_target, ""),
-    }
+/// Splits `name@range` at the last `@`, unless that `@` is the scope marker of
+/// a `@scope/name` without a range; the range is then empty. `None` when the
+/// package name is empty.
+fn split_alias_target(alias_target: &str) -> Option<(&str, &str)> {
+    let (name, range) = match alias_target.rsplit_once('@') {
+        Some((name, range)) if !(name.is_empty() && range.contains('/')) => (name, range),
+        _ => (alias_target, ""),
+    };
+    (!name.is_empty()).then_some((name, range))
 }
 
 /// A valid npm range never contains `:` or `/`, so those mark URLs, paths and

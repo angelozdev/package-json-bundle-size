@@ -73,6 +73,52 @@ fn alias_measures_the_real_package() {
 }
 
 #[test]
+fn scoped_alias_without_a_version_queries_latest() {
+    assert_eq!(
+        package_query("x", "npm:@scope/real", None),
+        Some(PackageQuery {
+            name: "@scope/real".into(),
+            version: None
+        })
+    );
+}
+
+#[test]
+fn alias_with_a_dist_tag_queries_latest() {
+    assert_eq!(
+        package_query("x", "npm:foo@latest", None),
+        Some(PackageQuery {
+            name: "foo".into(),
+            version: None
+        })
+    );
+}
+
+#[test]
+fn alias_uses_the_locked_version_over_its_range() {
+    assert_eq!(
+        package_query("x", "npm:foo@^1.0.0", Some("1.4.2")),
+        Some(PackageQuery {
+            name: "foo".into(),
+            version: Some("1.4.2".into())
+        })
+    );
+}
+
+#[test]
+fn alias_to_a_non_registry_range_is_skipped() {
+    assert_eq!(package_query("x", "npm:foo@file:../x", None), None);
+}
+
+#[test]
+fn alias_without_a_package_name_is_skipped() {
+    for spec in ["npm:", "npm:@1.0.0"] {
+        assert_eq!(package_query("x", spec, None), None, "{spec}");
+        assert_eq!(package_query("x", spec, Some("1.0.0")), None, "{spec}");
+    }
+}
+
+#[test]
 fn dist_tags_and_wildcards_query_latest() {
     for spec in ["latest", "next", "*", "", "x"] {
         assert_eq!(
