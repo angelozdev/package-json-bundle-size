@@ -15,8 +15,8 @@ const MAX_NODES: usize = 5_000_000;
 type Dependencies = HashMap<String, Resolution>;
 
 /// The part of a `pnpm-lock.yaml` this crate reads. A lockfile of a single
-/// project (lockfileVersion 6) has no `importers`: the dependency sections sit
-/// at the top level and belong to the root importer.
+/// project (lockfileVersion 5 and 6) has no `importers`: the dependency
+/// sections sit at the top level and belong to the root importer.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Document {
@@ -55,11 +55,24 @@ struct Importer {
     optional_dependencies: Dependencies,
 }
 
-/// What an importer resolved a dependency to. The lockfile also records the
-/// `specifier` it resolved from, which is not needed here.
+/// What an importer resolved a dependency to. Newer lockfiles record a map with
+/// the `specifier` it resolved from and the `version`; lockfileVersion 5
+/// (pnpm 6 and 7) records the version alone and lists the specifiers in a
+/// separate section. The specifier is not needed here.
 #[derive(Debug, Deserialize)]
-struct Resolution {
-    version: Option<String>,
+#[serde(untagged)]
+enum Resolution {
+    Version(String),
+    Detailed { version: Option<String> },
+}
+
+impl Resolution {
+    fn locked(&self) -> Option<&str> {
+        match self {
+            Resolution::Version(version) => Some(version),
+            Resolution::Detailed { version } => version.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -97,7 +110,7 @@ impl VersionSource for PnpmLockfile {
         ]
         .into_iter()
         .find_map(|dependencies| dependencies.get(name))?;
-        installed_version(resolution.version.as_deref()?)
+        installed_version(resolution.locked()?)
     }
 }
 

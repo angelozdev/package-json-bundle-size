@@ -715,3 +715,94 @@ fn yarn_lock_in_a_nearer_directory_wins_over_package_lock_above() {
     let locked = load_in(&dir, "a/b/package.json").unwrap();
     assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("2.0.0"));
 }
+
+#[test]
+fn pnpm_v5_single_project_lockfile_resolves_plain_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "pnpm-lock.yaml",
+        "lockfileVersion: 5.4\n\nspecifiers:\n  lodash: ^4.17.0\n  typescript: ~5.4.0\n\ndependencies:\n  lodash: 4.17.21\n\ndevDependencies:\n  typescript: 5.4.5\n\npackages:\n\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
+    );
+    let root = load_in(&dir, "package.json").unwrap();
+    assert_eq!(
+        root.version_of("lodash", "^4.17.0").as_deref(),
+        Some("4.17.21")
+    );
+    assert_eq!(
+        root.version_of("typescript", "~5.4.0").as_deref(),
+        Some("5.4.5")
+    );
+}
+
+#[test]
+fn pnpm_v5_importers_resolve_per_importer() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "pnpm-lock.yaml",
+        "lockfileVersion: 5.4\n\nimporters:\n\n  .:\n    specifiers:\n      lodash: ^4.17.21\n    dependencies:\n      lodash: 4.17.21\n\n  packages/foo:\n    specifiers:\n      bar: workspace:*\n      lodash: ^3.10.1\n      typescript: ~5.4.0\n    dependencies:\n      bar: link:../bar\n      lodash: 3.10.1\n    devDependencies:\n      typescript: 5.4.5\n\npackages:\n\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
+    );
+    let root = load_in(&dir, "package.json").unwrap();
+    assert_eq!(
+        root.version_of("lodash", "^4.17.21").as_deref(),
+        Some("4.17.21")
+    );
+    assert_eq!(root.version_of("typescript", "~5.4.0"), None);
+    let foo = load_in(&dir, "packages/foo/package.json").unwrap();
+    assert_eq!(
+        foo.version_of("lodash", "^3.10.1").as_deref(),
+        Some("3.10.1")
+    );
+    assert_eq!(
+        foo.version_of("typescript", "~5.4.0").as_deref(),
+        Some("5.4.5")
+    );
+    assert_eq!(foo.version_of("bar", "workspace:*"), None);
+}
+
+#[test]
+fn pnpm_plain_version_drops_the_peer_suffix_and_the_alias_target() {
+    let version = |locked: &str| {
+        pnpm_version(
+            &pnpm_lockfile(&format!("    dependencies:\n      dep: '{locked}'\n")),
+            "dep",
+        )
+    };
+    assert_eq!(version("1.2.3").as_deref(), Some("1.2.3"));
+    assert_eq!(version("18.2.0(react@18.2.0)").as_deref(), Some("18.2.0"));
+    assert_eq!(version("@scope/real@1.2.3").as_deref(), Some("1.2.3"));
+    assert_eq!(version("link:../foo"), None);
+    assert_eq!(version("file:../foo.tgz"), None);
+}
+
+#[test]
+fn pnpm_accepts_both_entry_shapes_in_one_lockfile() {
+    let lockfile = pnpm_lockfile(
+        "    dependencies:\n      plain: 1.0.0\n      detailed:\n        specifier: '*'\n        version: 2.0.0\n",
+    );
+    assert_eq!(pnpm_version(&lockfile, "plain").as_deref(), Some("1.0.0"));
+    assert_eq!(
+        pnpm_version(&lockfile, "detailed").as_deref(),
+        Some("2.0.0")
+    );
+}
+
+#[test]
+fn pnpm_entry_that_is_neither_a_version_nor_a_map_is_an_error() {
+    for entry in ["[1, 2]", "[]"] {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile = write(
+            dir.path(),
+            "pnpm-lock.yaml",
+            &pnpm_lockfile(&format!("    dependencies:\n      dep: {entry}\n")),
+        );
+        let error = LockedVersions::load(
+            &dir.path().join("package.json"),
+            &[dir.path().to_path_buf()],
+        )
+        .unwrap_err();
+        assert_eq!(error.path, lockfile, "{entry}");
+        assert!(!error.message.contains('\n'), "{}", error.message);
+    }
+}
