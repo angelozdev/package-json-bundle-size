@@ -102,7 +102,9 @@ impl Sizes {
     fn record_failure(&self, query: &PackageQuery, err: &FetchError) {
         match err {
             FetchError::Unavailable { .. } => self.set(query.clone(), SizeState::Unavailable),
-            FetchError::Transient(_) => self.forget(query),
+            FetchError::RetryableStatus { .. }
+            | FetchError::Request(_)
+            | FetchError::InvalidResponse => self.forget(query),
         }
     }
 

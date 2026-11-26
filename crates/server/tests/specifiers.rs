@@ -1,6 +1,8 @@
 mod support;
 
 use support::{FakeApi, Hint, TestProject, TestServer, package_param};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, Request, ResponseTemplate};
 
@@ -35,6 +37,32 @@ fn assert_no_error_ui(server: &TestServer) {
         server.notifications("window/showMessage"),
         Vec::<serde_json::Value>::new()
     );
+}
+
+async fn serve_truncated_size_responses() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a local port");
+    let api_url = format!("http://{}", listener.local_addr().expect("local address"));
+    tokio::spawn(async move {
+        while let Ok((connection, _)) = listener.accept().await {
+            tokio::spawn(answer_with_a_body_shorter_than_declared(connection));
+        }
+    });
+    api_url
+}
+
+async fn answer_with_a_body_shorter_than_declared(mut connection: TcpStream) {
+    let mut request_lines = BufReader::new(&mut connection).lines();
+    while let Ok(Some(line)) = request_lines.next_line().await {
+        if line.is_empty() {
+            break;
+        }
+    }
+    let headers =
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n";
+    let _ = connection.write_all(headers.as_bytes()).await;
+    let _ = connection.write_all(b"{\"gzip\":").await;
 }
 
 #[tokio::test]
@@ -262,5 +290,20 @@ async fn status_decides_between_unavailable_and_transient() {
     server
         .wait_for_log("throttled@1.0.0: request failed (HTTP 429)")
         .await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreadable_body_is_transient_and_logged_with_its_cause() {
+    let api_url = serve_truncated_size_responses().await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", ONE_DEPENDENCY);
+    let mut server = TestServer::start(&api_url, project.root()).await;
+    server.open(&pkg).await;
+
+    let log = server.wait_for_log("a@1.0.0: request failed (").await;
+
+    assert!(!log.contains("invalid response"), "{log}");
+    assert_eq!(server.inlay_hints(&pkg).await, vec![]);
     server.shutdown().await;
 }

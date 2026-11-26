@@ -12,7 +12,6 @@ const USER_AGENT: &str = concat!("package-json-bundle-size-lsp/", env!("CARGO_PK
 const USER_HEADER: &str = "x-bundlephobia-user";
 const USER_NAME: &str = "package-json-bundle-size-lsp";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const INVALID_RESPONSE: &str = "invalid response";
 
 /// Why a size could not be fetched. The `Display` text is the log message
 /// without the query.
@@ -21,16 +20,34 @@ pub(crate) enum FetchError {
     /// The API answered that it has no size for this query (a 4xx status other
     /// than 408 and 429); asking again would get the same answer.
     Unavailable { status: u16 },
-    /// A network error, a timeout, a status worth retrying (408, 429, 5xx) or a
-    /// response that is not a size; a later attempt may succeed.
-    Transient(String),
+    /// A status worth retrying (408, 429, 5xx); a later attempt may succeed.
+    RetryableStatus { status: u16 },
+    /// A network error, a timeout, or a response body that could not be read;
+    /// a later attempt may succeed.
+    Request(reqwest::Error),
+    /// The API answered 200 with something that is not a size; a later attempt
+    /// may succeed.
+    InvalidResponse,
 }
 
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FetchError::Unavailable { status } => write!(f, "unavailable (HTTP {status})"),
-            FetchError::Transient(reason) => write!(f, "request failed ({reason})"),
+            FetchError::RetryableStatus { status } => write!(f, "request failed (HTTP {status})"),
+            FetchError::Request(err) => write!(f, "request failed ({err})"),
+            FetchError::InvalidResponse => f.write_str("request failed (invalid response)"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FetchError::Request(err) => Some(err),
+            FetchError::Unavailable { .. }
+            | FetchError::RetryableStatus { .. }
+            | FetchError::InvalidResponse => None,
         }
     }
 }
@@ -65,18 +82,14 @@ impl Bundlephobia {
             .query(&[("package", query.to_string())])
             .send()
             .await
-            .map_err(|err| FetchError::Transient(err.to_string()))?;
+            .map_err(FetchError::Request)?;
         let status = response.status();
         if !status.is_success() {
             return Err(error_for_status(status));
         }
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|_| FetchError::Transient(INVALID_RESPONSE.to_owned()))?;
-        body["gzip"]
-            .as_u64()
-            .ok_or_else(|| FetchError::Transient(INVALID_RESPONSE.to_owned()))
+        let body = response.bytes().await.map_err(FetchError::Request)?;
+        let size: Value = serde_json::from_slice(&body).map_err(|_| FetchError::InvalidResponse)?;
+        size["gzip"].as_u64().ok_or(FetchError::InvalidResponse)
     }
 }
 
@@ -88,6 +101,8 @@ fn error_for_status(status: StatusCode) -> FetchError {
             status: status.as_u16(),
         }
     } else {
-        FetchError::Transient(format!("HTTP {}", status.as_u16()))
+        FetchError::RetryableStatus {
+            status: status.as_u16(),
+        }
     }
 }
