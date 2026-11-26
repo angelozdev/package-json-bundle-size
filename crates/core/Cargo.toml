@@ -1,0 +1,15 @@
+[package]
+name = "bundle-size-core"
+description = "Pure logic for package-json-bundle-size: manifest parsing, version selection, size formatting."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "bundle_size_core"
+
+[dependencies]
+jsonc-parser.workspace = true
+node-semver.workspace = true
