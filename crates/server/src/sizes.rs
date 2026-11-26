@@ -26,10 +26,52 @@ enum SizeState {
     Unavailable,
 }
 
+/// Where the `workspace/inlayHint/refresh` requests stand. A refresh sent
+/// after a size became known shows it, so requests that come in while one is
+/// in flight need only one more refresh between them.
+enum RefreshState {
+    Idle,
+    InFlight,
+    FollowUpDue,
+}
+
+impl RefreshState {
+    /// Notes that a refresh is wanted; `true` when the caller must send it
+    /// because none is in flight.
+    fn request(&mut self) -> bool {
+        match self {
+            RefreshState::Idle => {
+                *self = RefreshState::InFlight;
+                true
+            }
+            RefreshState::InFlight | RefreshState::FollowUpDue => {
+                *self = RefreshState::FollowUpDue;
+                false
+            }
+        }
+    }
+
+    /// Notes that the refresh in flight has been answered; `true` when
+    /// another was requested meanwhile and the caller must send it now.
+    fn complete(&mut self) -> bool {
+        match self {
+            RefreshState::FollowUpDue => {
+                *self = RefreshState::InFlight;
+                true
+            }
+            RefreshState::Idle | RefreshState::InFlight => {
+                *self = RefreshState::Idle;
+                false
+            }
+        }
+    }
+}
+
 /// Session state of every query: starts fetches and tells the client to
 /// refresh its hints when a size arrives or a document asks for known sizes.
 pub(crate) struct Sizes {
     states: Mutex<HashMap<PackageQuery, SizeState>>,
+    refresh: Mutex<RefreshState>,
     bundlephobia: Bundlephobia,
     limiter: RateLimiter,
     disk_cache: Option<DiskCache>,
@@ -45,6 +87,7 @@ impl Sizes {
     ) -> Sizes {
         Sizes {
             states: Mutex::new(HashMap::new()),
+            refresh: Mutex::new(RefreshState::Idle),
             bundlephobia,
             limiter: RateLimiter::new(
                 MAX_CONCURRENT_REQUESTS,
@@ -192,10 +235,27 @@ impl Sizes {
         lock(&self.states).remove(query);
     }
 
+    /// Asks the client to refresh its hints, unless it does not support that.
+    /// At most one request is in flight at a time: when one already is, this
+    /// returns at once and that request's sender sends one more after the
+    /// answer, so the final state is always followed by a refresh without a
+    /// burst of requests in between.
     async fn refresh_hints(&self) {
         if !self.refresh_supported.load(Ordering::Relaxed) {
             return;
         }
+        if !lock(&self.refresh).request() {
+            return;
+        }
+        loop {
+            self.send_refresh().await;
+            if !lock(&self.refresh).complete() {
+                return;
+            }
+        }
+    }
+
+    async fn send_refresh(&self) {
         if let Err(err) = self.client.inlay_hint_refresh().await {
             self.client
                 .log_message(

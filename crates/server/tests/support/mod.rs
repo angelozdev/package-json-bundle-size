@@ -205,6 +205,7 @@ struct Shared {
     pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     notifications: Mutex<Vec<Value>>,
     refresh_requests: AtomicUsize,
+    refresh_reply_delay: Duration,
 }
 
 /// The language server binary, running as a child process and spoken to over
@@ -232,8 +233,33 @@ impl TestServer {
     /// Like [`TestServer::start`], with the project root announced the way
     /// `roots` says.
     pub(crate) async fn start_with_roots(api_url: &str, roots: ClientRoots<'_>) -> TestServer {
+        TestServer::start_private(api_url, roots, Duration::ZERO).await
+    }
+
+    /// Like [`TestServer::start`], with the client taking `reply_delay` to
+    /// answer each `workspace/inlayHint/refresh` request, like a client busy
+    /// redrawing.
+    pub(crate) async fn start_with_slow_refresh_replies(
+        api_url: &str,
+        workspace_root: &Path,
+        reply_delay: Duration,
+    ) -> TestServer {
+        TestServer::start_private(
+            api_url,
+            ClientRoots::WorkspaceFolder(workspace_root),
+            reply_delay,
+        )
+        .await
+    }
+
+    async fn start_private(
+        api_url: &str,
+        roots: ClientRoots<'_>,
+        refresh_reply_delay: Duration,
+    ) -> TestServer {
         let cache = TempDir::new().expect("create temp cache dir");
-        let mut server = TestServer::launch(api_url, roots, cache.path()).await;
+        let mut server =
+            TestServer::launch(api_url, roots, cache.path(), refresh_reply_delay).await;
         server.private_cache = Some(cache);
         server
     }
@@ -249,11 +275,17 @@ impl TestServer {
             api_url,
             ClientRoots::WorkspaceFolder(workspace_root),
             cache_dir,
+            Duration::ZERO,
         )
         .await
     }
 
-    async fn launch(api_url: &str, roots: ClientRoots<'_>, cache_dir: &Path) -> TestServer {
+    async fn launch(
+        api_url: &str,
+        roots: ClientRoots<'_>,
+        cache_dir: &Path,
+        refresh_reply_delay: Duration,
+    ) -> TestServer {
         let mut child = Command::new(env!("CARGO_BIN_EXE_package-json-bundle-size-lsp"))
             .args(["--api-url", api_url])
             .arg("--cache-dir")
@@ -266,7 +298,10 @@ impl TestServer {
             .expect("spawn language server");
         let stdin = Arc::new(AsyncMutex::new(child.stdin.take().expect("piped stdin")));
         let stdout = child.stdout.take().expect("piped stdout");
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            refresh_reply_delay,
+            ..Shared::default()
+        });
         tokio::spawn(read_loop(
             BufReader::new(stdout),
             Arc::clone(&shared),
@@ -610,19 +645,29 @@ impl Drop for ReleasePendingOnDrop {
 }
 
 /// Counts refresh requests and answers every request of the server with
-/// `null`. A failed write is ignored: it means the server is gone, and the
-/// read loop ends on EOF.
+/// `null`, a refresh after the configured delay. A failed write is ignored: it
+/// means the server is gone, and the read loop ends on EOF.
 async fn answer_server_request(
     shared: &Shared,
-    stdin: &AsyncMutex<ChildStdin>,
+    stdin: &Arc<AsyncMutex<ChildStdin>>,
     method: &str,
     id: &Value,
 ) {
+    let mut delay = Duration::ZERO;
     if method == REFRESH_METHOD {
         shared.refresh_requests.fetch_add(1, Ordering::SeqCst);
+        delay = shared.refresh_reply_delay;
     }
     let reply = json!({ "jsonrpc": "2.0", "id": id, "result": null });
-    let _ = send(stdin, &reply).await;
+    if delay.is_zero() {
+        let _ = send(stdin, &reply).await;
+    } else {
+        let stdin = Arc::clone(stdin);
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = send(&stdin, &reply).await;
+        });
+    }
 }
 
 /// Hands a response of the server to the `request` awaiting that id, if any.

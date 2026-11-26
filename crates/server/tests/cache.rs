@@ -279,3 +279,37 @@ async fn unusable_cache_dir_is_logged_and_hints_still_show() {
 
     assert_eq!(shown, vec![hint(2, 16, "1 kB")]);
 }
+
+#[tokio::test]
+async fn refreshes_are_coalesced_when_many_sizes_arrive_together() {
+    const DEPENDENCIES: usize = 20;
+    const MAX_REFRESHES: usize = 5;
+    let names: Vec<String> = (0..DEPENDENCIES)
+        .map(|index| format!("dep{index}"))
+        .collect();
+    let queries: Vec<String> = names.iter().map(|name| format!("{name}@1.0.0")).collect();
+    let sizes: Vec<(&str, u64)> = queries.iter().map(|query| (query.as_str(), 1000)).collect();
+    let entries: Vec<String> = names
+        .iter()
+        .map(|name| format!("    \"{name}\": \"1.0.0\""))
+        .collect();
+    let api = FakeApi::with_sizes(&sizes).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", &package_json_with(&entries.join(",\n")));
+    let cache = TempDir::new().unwrap();
+    open_and_wait_for_hints(&api, &project, cache.path(), &pkg, DEPENDENCIES).await;
+
+    let mut server = TestServer::start_with_cache(&api.uri(), project.root(), cache.path()).await;
+    server.open(&pkg).await;
+    server.wait_for_hints(&pkg, DEPENDENCIES).await;
+    server.wait_for_refresh(1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert_eq!(api.requested().await.len(), DEPENDENCIES);
+    assert!(
+        server.refresh_requests() <= MAX_REFRESHES,
+        "{} refresh requests for {DEPENDENCIES} sizes",
+        server.refresh_requests()
+    );
+    server.shutdown().await;
+}
