@@ -25,3 +25,68 @@ fn query_displays_as_api_parameter() {
         "react"
     );
 }
+
+#[test]
+fn non_registry_specifiers_are_skipped() {
+    for spec in [
+        "workspace:*",
+        "workspace:^1.0.0",
+        "file:../x",
+        "link:../y",
+        "portal:../z",
+        "github:user/repo",
+        "user/repo",
+        "user/repo#v1",
+        "git+https://github.com/u/r.git",
+        "git://github.com/u/r.git",
+        "https://example.com/x.tgz",
+        "./local.tgz",
+        "x.tar.gz",
+    ] {
+        assert_eq!(package_query("dep", spec, None), None, "{spec}");
+    }
+}
+
+#[test]
+fn alias_measures_the_real_package() {
+    assert_eq!(
+        package_query("left-pad", "npm:is-odd@^3.0.0", None),
+        Some(PackageQuery {
+            name: "is-odd".into(),
+            version: Some("3.0.0".into())
+        })
+    );
+    assert_eq!(
+        package_query("x", "npm:@scope/real@^1.2.0", None),
+        Some(PackageQuery {
+            name: "@scope/real".into(),
+            version: Some("1.2.0".into())
+        })
+    );
+    assert_eq!(
+        package_query("x", "npm:real", None),
+        Some(PackageQuery {
+            name: "real".into(),
+            version: None
+        })
+    );
+}
+
+#[test]
+fn dist_tags_and_wildcards_query_latest() {
+    for spec in ["latest", "next", "*", "", "x"] {
+        assert_eq!(
+            package_query("react", spec, None).unwrap().version,
+            None,
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn skipped_specifier_wins_over_locked_version() {
+    assert_eq!(
+        package_query("foo", "workspace:*", Some("0.0.0-use.local")),
+        None
+    );
+}

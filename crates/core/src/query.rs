@@ -20,15 +20,49 @@ impl fmt::Display for PackageQuery {
     }
 }
 
-/// Builds the query for a dependency: the locked version when known, otherwise
-/// the minimum version the spec allows.
+const ALIAS_PREFIX: &str = "npm:";
+const ARCHIVE_SUFFIXES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
+
+/// Builds the query for a dependency, or `None` when the spec does not point at
+/// the npm registry (`workspace:`, `file:`, git URLs, `user/repo`, tarballs):
+/// bundlephobia cannot measure those, and that wins over any locked version.
+///
+/// For an `npm:real-name@range` alias the query is for the real package. The
+/// version is the locked one when known, otherwise the minimum the range
+/// allows; dist-tags (`latest`, `next`) and wildcards ask for the latest.
 pub fn package_query(name: &str, spec: &str, locked_version: Option<&str>) -> Option<PackageQuery> {
+    let (name, range) = match spec.strip_prefix(ALIAS_PREFIX) {
+        Some(alias_target) => split_alias_target(alias_target),
+        None => (name, spec),
+    };
+    if !is_registry_range(range) {
+        return None;
+    }
     Some(PackageQuery {
         name: name.to_owned(),
         version: locked_version
             .map(str::to_owned)
-            .or_else(|| min_version(spec)),
+            .or_else(|| min_version(range)),
     })
+}
+
+/// Splits `name@range` at the last `@` that is not the scope marker at
+/// position 0; without one, the range is empty.
+fn split_alias_target(alias_target: &str) -> (&str, &str) {
+    match alias_target.rfind('@').filter(|&at| at > 0) {
+        Some(at) => (&alias_target[..at], &alias_target[at + 1..]),
+        None => (alias_target, ""),
+    }
+}
+
+/// A valid npm range never contains `:` or `/`, so those mark URLs, paths and
+/// `user/repo` shorthands. A bare archive name like `x.tar.gz` has neither, so
+/// archives are recognized by their suffix.
+fn is_registry_range(range: &str) -> bool {
+    !range.contains([':', '/'])
+        && !ARCHIVE_SUFFIXES
+            .iter()
+            .any(|suffix| range.ends_with(suffix))
 }
 
 /// Minimum version a semver range allows. `None` when the spec does not parse
