@@ -118,6 +118,11 @@ fn locked_version_fits(locked: &str, range: &str) -> bool {
     is_wildcard(&range) || range.satisfies(&locked)
 }
 
+/// Whether `range` has no bounds: `*`, `x`, `X` and `>=0.0.0` all parse to the
+/// same range. It needs its own check because that range is `>=0.0.0`, and
+/// node-semver does not let a range without a prerelease comparator match a
+/// prerelease version, so `satisfies` would reject a locked `1.0.0-beta.1`
+/// that a wildcard should accept.
 fn is_wildcard(range: &Range) -> bool {
     Range::parse("*").is_ok_and(|wildcard| *range == wildcard)
 }

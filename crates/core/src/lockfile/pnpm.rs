@@ -9,7 +9,16 @@ use super::{ParseError, VersionSource};
 
 const ROOT_IMPORTER: &str = ".";
 const LOCAL_PREFIXES: [&str; 2] = ["link:", "file:"];
+/// The most parser events (every scalar, mapping and sequence boundary) one
+/// `pnpm-lock.yaml` may produce. The parser's default budget is sized for
+/// configuration files; the `packages` and `snapshots` sections of a monorepo
+/// lockfile hold one entry per installed package and need orders of magnitude
+/// more. The limit stays finite so that a corrupt or hostile file is rejected
+/// instead of exhausting memory.
 const MAX_EVENTS: usize = 20_000_000;
+
+/// The most nodes (scalars, mappings and sequences) one `pnpm-lock.yaml` may
+/// contain. Raised and bounded for the same reasons as [`MAX_EVENTS`].
 const MAX_NODES: usize = 5_000_000;
 
 type Dependencies = HashMap<String, Resolution>;
@@ -17,6 +26,12 @@ type Dependencies = HashMap<String, Resolution>;
 /// The part of a `pnpm-lock.yaml` this crate reads. A lockfile of a single
 /// project (lockfileVersion 5 and 6) has no `importers`: the dependency
 /// sections sit at the top level and belong to the root importer.
+///
+/// The three dependency sections repeat those of [`Importer`] instead of
+/// flattening an `Importer` into this struct. `#[serde(flatten)]` makes serde
+/// buffer every key the struct does not name into an intermediate tree before
+/// deserializing, and in a lockfile that is the `packages` and `snapshots`
+/// maps, by far the largest part of the file.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Document {
@@ -43,7 +58,9 @@ impl Document {
     }
 }
 
-/// The direct dependencies one workspace package resolved, by section.
+/// The direct dependencies one workspace package resolved, by section. The
+/// sections are declared again in [`Document`] for the single-project layout,
+/// which is why `Document` does not flatten this struct: see there.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Importer {
@@ -81,8 +98,8 @@ struct PnpmLockfile {
 }
 
 /// Parses a `pnpm-lock.yaml` for the package.json in `importer`. The parser's
-/// default budget (250 000 nodes) rejects the lockfiles of large monorepos,
-/// so it is raised to `MAX_NODES` and `MAX_EVENTS`.
+/// default budget rejects the lockfiles of large monorepos, so it is raised to
+/// [`MAX_EVENTS`] and [`MAX_NODES`].
 pub(super) fn parse(contents: &str, importer: &str) -> Result<Box<dyn VersionSource>, ParseError> {
     let options = serde_saphyr::options! {
         budget: serde_saphyr::budget! {
