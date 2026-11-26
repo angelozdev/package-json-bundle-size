@@ -52,10 +52,11 @@ pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
 }
 
 /// Byte offset for the hint: the end of the value, or just past the comma
-/// that follows it (skipping whitespace in between).
+/// that follows it on the same line (spaces and tabs may sit in between). A
+/// comma on a later line (leading-comma style) leaves the hint on the value's line.
 fn hint_offset(text: &str, value_end: usize) -> usize {
     let rest = &text.as_bytes()[value_end..];
-    match rest.iter().position(|byte| !byte.is_ascii_whitespace()) {
+    match rest.iter().position(|byte| !matches!(byte, b' ' | b'\t')) {
         Some(skipped) if rest[skipped] == b',' => value_end + skipped + 1,
         _ => value_end,
     }
