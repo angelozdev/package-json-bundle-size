@@ -47,7 +47,7 @@ The hint is the **min+gzip** size, the number bundlephobia.com shows, with the s
 
 The server only handles files named exactly `package.json`; every other JSON file is ignored, with no network requests.
 
-Hints are computed when `package.json` is opened and when it is saved. A dependency whose version you have edited has no hint until you save. Sizes arrive as the answers come in, so on a cold cache a large `package.json` fills in gradually.
+Hints are computed when `package.json` is opened and when it is saved. A dependency whose version you have edited has no hint until you save. The hints for the part of the file you can see appear once their sizes are known, which on the first fetch can take up to 10 seconds; a size that takes longer appears on the next edit, save or reopen. The server asks Zed to refresh its hints once after each save, and never as individual sizes arrive, because Zed re-requests only the visible part of the file on a refresh and would leave the rest without hints until the next edit.
 
 If a size cannot be fetched (the package or version is unknown to bundlephobia, the network is down, bundlephobia is limiting requests), no hint is shown and no error appears in the editor. The reason is written to the server log: run `dev: open language server logs` in Zed and pick `package-json-bundle-size-lsp`. A package that bundlephobia has no size for is not asked again until the server restarts. When bundlephobia is limiting requests, the server waits as long as it asks and tries again on its own, up to three attempts per package. Other failures are retried the next time you open or save the file.
 
@@ -118,6 +118,7 @@ With `binary.path` set, Zed starts that binary directly: the extension downloads
 
 - `--cache-dir <dir>`: where sizes are cached on disk.
 - `--api-url <url>`: base URL of the bundlephobia API, `https://bundlephobia.com` by default.
+- `--hint-wait-ms <ms>`: how long a request for hints waits for sizes that are still being fetched, and how long the refresh after a save waits for the saved file's sizes, before answering with the sizes known by then. 10000 (10 seconds) by default.
 
 ## Development
 
