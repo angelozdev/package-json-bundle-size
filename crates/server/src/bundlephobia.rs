@@ -2,6 +2,7 @@ use std::fmt;
 use std::time::Duration;
 
 use bundle_size_core::PackageQuery;
+use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
 
@@ -11,18 +12,25 @@ const USER_AGENT: &str = concat!("package-json-bundle-size-lsp/", env!("CARGO_PK
 const USER_HEADER: &str = "x-bundlephobia-user";
 const USER_NAME: &str = "package-json-bundle-size-lsp";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const INVALID_RESPONSE: &str = "invalid response";
 
-/// Why a size could not be fetched.
+/// Why a size could not be fetched. The `Display` text is the log message
+/// without the query.
 #[derive(Debug)]
 pub(crate) enum FetchError {
-    /// Anything that went wrong; the message is meant for the log.
+    /// The API answered that it has no size for this query (a 4xx status other
+    /// than 408 and 429); asking again would get the same answer.
+    Unavailable { status: u16 },
+    /// A network error, a timeout, a status worth retrying (408, 429, 5xx) or a
+    /// response that is not a size; a later attempt may succeed.
     Transient(String),
 }
 
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            FetchError::Transient(message) => f.write_str(message),
+            FetchError::Unavailable { status } => write!(f, "unavailable (HTTP {status})"),
+            FetchError::Transient(reason) => write!(f, "request failed ({reason})"),
         }
     }
 }
@@ -57,17 +65,29 @@ impl Bundlephobia {
             .query(&[("package", query.to_string())])
             .send()
             .await
-            .map_err(|err| FetchError::Transient(format!("{query}: {err}")))?;
+            .map_err(|err| FetchError::Transient(err.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(FetchError::Transient(format!("{query}: HTTP {status}")));
+            return Err(error_for_status(status));
         }
         let body: Value = response
             .json()
             .await
-            .map_err(|err| FetchError::Transient(format!("{query}: invalid response: {err}")))?;
-        body["gzip"].as_u64().ok_or_else(|| {
-            FetchError::Transient(format!("{query}: response has no numeric `gzip`"))
-        })
+            .map_err(|_| FetchError::Transient(INVALID_RESPONSE.to_owned()))?;
+        body["gzip"]
+            .as_u64()
+            .ok_or_else(|| FetchError::Transient(INVALID_RESPONSE.to_owned()))
+    }
+}
+
+fn error_for_status(status: StatusCode) -> FetchError {
+    let retryable =
+        status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::TOO_MANY_REQUESTS;
+    if status.is_client_error() && !retryable {
+        FetchError::Unavailable {
+            status: status.as_u16(),
+        }
+    } else {
+        FetchError::Transient(format!("HTTP {}", status.as_u16()))
     }
 }

@@ -136,7 +136,8 @@ impl FakeApi {
     }
 }
 
-fn package_param(request: &Request) -> Option<String> {
+/// The `package` query parameter of a request to the fake API.
+pub fn package_param(request: &Request) -> Option<String> {
     request
         .url
         .query_pairs()

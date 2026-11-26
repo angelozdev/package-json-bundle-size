@@ -7,13 +7,14 @@ use bundle_size_core::PackageQuery;
 use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::MessageType;
 
-use crate::bundlephobia::Bundlephobia;
+use crate::bundlephobia::{Bundlephobia, FetchError};
 
 /// What the session knows about one query.
 enum SizeState {
     Pending,
     Known(u64),
-    /// The fetch failed; the session does not try that query again.
+    /// The API has no size for this query (a 4xx answer). Kept in memory only:
+    /// the session does not ask again, a restart does.
     Unavailable,
 }
 
@@ -49,7 +50,8 @@ impl Sizes {
         }
     }
 
-    /// Starts a background fetch for each query the session has not seen yet.
+    /// Starts a background fetch for each query the session has no state for: not
+    /// requested yet, or failed transiently.
     pub(crate) fn request(self: &Arc<Self>, queries: impl IntoIterator<Item = PackageQuery>) {
         let mut fresh = Vec::new();
         {
@@ -74,16 +76,29 @@ impl Sizes {
                 self.refresh_hints().await;
             }
             Err(err) => {
-                self.set(query, SizeState::Unavailable);
+                self.record_failure(&query, &err);
                 self.client
-                    .log_message(MessageType::LOG, format!("size unavailable: {err}"))
+                    .log_message(MessageType::LOG, format!("{query}: {err}"))
                     .await;
             }
         }
     }
 
+    /// Remembers only failures that would repeat; a transient one leaves the
+    /// query without state so that the next open or save tries it again.
+    fn record_failure(&self, query: &PackageQuery, err: &FetchError) {
+        match err {
+            FetchError::Unavailable { .. } => self.set(query.clone(), SizeState::Unavailable),
+            FetchError::Transient(_) => self.forget(query),
+        }
+    }
+
     fn set(&self, query: PackageQuery, state: SizeState) {
         self.states.lock().expect("sizes lock").insert(query, state);
+    }
+
+    fn forget(&self, query: &PackageQuery) {
+        self.states.lock().expect("sizes lock").remove(query);
     }
 
     async fn refresh_hints(&self) {
