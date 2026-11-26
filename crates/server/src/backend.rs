@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::future::ready;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -132,8 +131,13 @@ fn root_uri(params: &InitializeParams) -> Option<&Uri> {
     params.root_uri.as_ref()
 }
 
+/// The local path of a `file:` URI, rebuilt from its components so that it
+/// uses the platform's separators: on Windows the URI decoding yields
+/// `C:/Users/...`, and joining a file name onto that would mix `/` and `\`
+/// in paths shown in the logs.
 fn local_path(uri: &Uri) -> Option<PathBuf> {
-    uri.to_file_path().map(Cow::into_owned)
+    uri.to_file_path()
+        .map(|path| path.components().collect::<PathBuf>())
 }
 
 impl LanguageServer for Backend {
@@ -241,5 +245,29 @@ impl LanguageServer for Backend {
             })
             .collect();
         Ok(Some(hints))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn local_path_uses_windows_separators() {
+        let uri: Uri = "file:///C:/Users/someone/project/package.json"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            local_path(&uri),
+            Some(PathBuf::from(r"C:\Users\someone\project\package.json"))
+        );
+    }
+
+    #[test]
+    fn local_path_round_trips_a_native_path() {
+        let path = std::env::temp_dir().join("project").join("package.json");
+        let uri = Uri::from_file_path(&path).unwrap();
+        assert_eq!(local_path(&uri), Some(path));
     }
 }
