@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tower_lsp_server::ls_types::Uri;
@@ -274,6 +274,22 @@ impl TestServer {
         self.shared.refresh_requests.load(Ordering::SeqCst)
     }
 
+    /// Waits until the server has sent at least `n` `workspace/inlayHint/refresh`
+    /// requests. A hint can be stored before its refresh request reaches the
+    /// harness, so asserting `refresh_requests()` right after a hint is racy.
+    pub async fn wait_for_refresh(&self, n: usize) {
+        let what = format!("{n} {REFRESH_METHOD} request(s)");
+        eventually(&what, async || {
+            let seen = self.refresh_requests();
+            if seen >= n {
+                Ok(())
+            } else {
+                Err(format!("{seen} so far"))
+            }
+        })
+        .await
+    }
+
     /// Every notification received from the server with this method.
     pub fn notifications(&self, method: &str) -> Vec<Value> {
         self.shared
@@ -379,25 +395,58 @@ async fn send(stdin: &AsyncMutex<ChildStdin>, message: &Value) -> std::io::Resul
     stdin.flush().await
 }
 
-/// Reads one `Content-Length`-framed message; `None` once the stream ends.
-async fn read_message(stdout: &mut BufReader<ChildStdout>) -> Option<Value> {
+/// Reads one `Content-Length`-framed message; `None` once the stream ends
+/// between messages. Panics, naming the cause, on a malformed frame or body:
+/// a server that sends garbage is a bug the test run must report.
+async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Value> {
     let mut content_length = None;
+    let mut first_line = true;
     loop {
         let mut line = String::new();
-        if stdout.read_line(&mut line).await.ok()? == 0 {
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .unwrap_or_else(|err| panic!("reading a header line from the server failed: {err}"));
+        if read == 0 {
+            assert!(first_line, "server output ended inside a frame header");
             return None;
         }
+        first_line = false;
         let line = line.trim_end();
         if line.is_empty() {
             break;
         }
         if let Some(length) = line.strip_prefix("Content-Length:") {
-            content_length = length.trim().parse().ok();
+            content_length = Some(length.trim().parse::<usize>().unwrap_or_else(|err| {
+                panic!("malformed frame: bad Content-Length in {line:?}: {err}")
+            }));
         }
     }
-    let mut body = vec![0; content_length?];
-    stdout.read_exact(&mut body).await.ok()?;
-    serde_json::from_slice(&body).ok()
+    let length = content_length.expect("malformed frame: header without Content-Length");
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).await.unwrap_or_else(|err| {
+        panic!("malformed frame: expected a {length}-byte body: {err}");
+    });
+    let message = serde_json::from_slice(&body).unwrap_or_else(|err| {
+        panic!(
+            "malformed frame: body is not valid JSON ({err}): {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    Some(message)
+}
+
+/// Wakes everyone waiting for a response once the reader ends, whether it ran
+/// out of output or panicked on a malformed message.
+struct ReleasePendingOnDrop(Arc<Shared>);
+
+impl Drop for ReleasePendingOnDrop {
+    fn drop(&mut self) {
+        // Dropping the senders makes each waiting `request` fail right away.
+        if let Ok(mut pending) = self.0.pending.lock() {
+            pending.clear();
+        }
+    }
 }
 
 async fn read_loop(
@@ -405,6 +454,7 @@ async fn read_loop(
     shared: Arc<Shared>,
     stdin: Arc<AsyncMutex<ChildStdin>>,
 ) {
+    let _release = ReleasePendingOnDrop(Arc::clone(&shared));
     while let Some(message) = read_message(&mut stdout).await {
         let method = message.get("method").and_then(Value::as_str);
         match (method, message.get("id")) {
@@ -434,6 +484,4 @@ async fn read_loop(
             (None, None) => {}
         }
     }
-    // The server is gone: dropping the senders wakes up whoever is waiting.
-    shared.pending.lock().expect("pending lock").clear();
 }
