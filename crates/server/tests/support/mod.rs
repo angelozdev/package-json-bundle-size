@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
-use tower_lsp_server::ls_types::Uri;
+use tower_lsp_server::ls_types::{MessageType, Uri};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -50,6 +50,27 @@ impl Hint {
             label: hint["label"]
                 .as_str()
                 .expect("hint label is a string")
+                .to_owned(),
+        }
+    }
+}
+
+/// A `window/logMessage` as seen by the client.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LogMessage {
+    pub(crate) message_type: MessageType,
+    pub(crate) text: String,
+}
+
+impl LogMessage {
+    fn from_json(notification: &Value) -> LogMessage {
+        let params = &notification["params"];
+        LogMessage {
+            message_type: serde_json::from_value(params["type"].clone())
+                .unwrap_or_else(|err| panic!("window/logMessage without a valid type: {err}")),
+            text: params["message"]
+                .as_str()
+                .expect("window/logMessage message is a string")
                 .to_owned(),
         }
     }
@@ -338,17 +359,38 @@ impl TestServer {
         .await
     }
 
-    /// Waits for a `window/logMessage` containing `needle` and returns its text.
+    /// Waits for a `window/logMessage` containing `needle` and returns its
+    /// text; panics if that message is not of type `MessageType::LOG`.
     pub(crate) async fn wait_for_log(&self, needle: &str) -> String {
         let what = format!("a window/logMessage containing {needle:?}");
-        eventually(&what, async || {
+        let found = eventually(&what, async || {
             let logs = self.log_messages();
-            match logs.iter().find(|message| message.contains(needle)) {
-                Some(message) => Ok(message.clone()),
+            match logs.iter().find(|log| log.text.contains(needle)) {
+                Some(log) => Ok(log.clone()),
                 None => Err(format!("{logs:#?}")),
             }
         })
-        .await
+        .await;
+        assert_eq!(
+            found.message_type,
+            MessageType::LOG,
+            "failures go only to window/logMessage with MessageType::LOG: {found:?}"
+        );
+        found.text
+    }
+
+    /// Panics unless every `window/logMessage` received so far is of type
+    /// `MessageType::LOG`.
+    pub(crate) fn assert_logs_use_log_type(&self) {
+        let not_log: Vec<LogMessage> = self
+            .log_messages()
+            .into_iter()
+            .filter(|log| log.message_type != MessageType::LOG)
+            .collect();
+        assert!(
+            not_log.is_empty(),
+            "failures go only to window/logMessage with MessageType::LOG: {not_log:#?}"
+        );
     }
 
     /// How many `workspace/inlayHint/refresh` requests the server has sent.
@@ -384,8 +426,10 @@ impl TestServer {
             .collect()
     }
 
-    /// Sends `shutdown` and `exit`, then waits for the process to terminate.
+    /// Checks that every log so far used `MessageType::LOG`, sends `shutdown`
+    /// and `exit`, then waits for the process to terminate.
     pub(crate) async fn shutdown(mut self) {
+        self.assert_logs_use_log_type();
         self.request("shutdown", Value::Null).await;
         self.notify("exit", Value::Null).await;
         let status = tokio::time::timeout(WAIT, self.child.wait())
@@ -402,10 +446,10 @@ impl TestServer {
         version
     }
 
-    fn log_messages(&self) -> Vec<String> {
+    fn log_messages(&self) -> Vec<LogMessage> {
         self.notifications("window/logMessage")
             .iter()
-            .filter_map(|log| log["params"]["message"].as_str().map(str::to_owned))
+            .map(LogMessage::from_json)
             .collect()
     }
 

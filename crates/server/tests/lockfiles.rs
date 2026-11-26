@@ -223,5 +223,6 @@ async fn corrupt_lockfile_logs_and_uses_ranges() {
         server.notifications("window/showMessage"),
         Vec::<Value>::new()
     );
+    server.assert_logs_use_log_type();
     server.shutdown().await;
 }
