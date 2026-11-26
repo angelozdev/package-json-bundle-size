@@ -3,8 +3,10 @@ use std::sync::Arc;
 use bundle_size_core::format_size;
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{
-    DidOpenTextDocumentParams, InitializeParams, InitializeResult, InlayHint, InlayHintParams,
-    OneOf, Position, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncOptions,
+    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, InitializeParams, InitializeResult, InlayHint, InlayHintParams,
+    OneOf, Position, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions,
 };
 use tower_lsp_server::{Client, LanguageServer};
 
@@ -42,6 +44,9 @@ impl LanguageServer for Backend {
                 text_document_sync: Some(TextDocumentSyncCapability::Options(
                     TextDocumentSyncOptions {
                         open_close: Some(true),
+                        change: Some(TextDocumentSyncKind::FULL),
+                        // Without the text: the server keeps what `didChange` sent.
+                        save: Some(true.into()),
                         ..Default::default()
                     },
                 )),
@@ -63,6 +68,24 @@ impl LanguageServer for Backend {
         }
         let queries = self.documents.open(document.uri, document.text);
         self.sizes.request(queries);
+    }
+
+    async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        // Full sync: the last change carries the whole text.
+        if let Some(change) = params.content_changes.into_iter().last() {
+            self.documents
+                .change(&params.text_document.uri, change.text);
+        }
+    }
+
+    async fn did_save(&self, params: DidSaveTextDocumentParams) {
+        // Queries the session already knows about are not fetched again.
+        let queries = self.documents.save(&params.text_document.uri);
+        self.sizes.request(queries);
+    }
+
+    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        self.documents.close(&params.text_document.uri);
     }
 
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {

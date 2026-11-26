@@ -1,0 +1,194 @@
+mod support;
+
+use support::{FakeApi, Hint, TestProject, TestServer};
+
+/// One dependency, on line 2, with its hint at the end of that line.
+const ONE_DEPENDENCY: &str = "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\"\n  }\n}\n";
+
+fn hint(line: u32, character: u32, label: &str) -> Hint {
+    Hint {
+        line,
+        character,
+        label: label.into(),
+    }
+}
+
+#[tokio::test]
+async fn shows_hints_for_all_dependency_sections() {
+    let api = FakeApi::with_sizes(&[
+        ("@babel/core@7.24.0", 1000),
+        ("c@1.0.0", 2000),
+        ("d@1.0.0", 3072),
+    ])
+    .await;
+    let project = TestProject::new();
+    let pkg = project.write(
+        "package.json",
+        r#"{
+  "dependencies": {
+    "@babel/core": "7.24.0"
+  },
+  "devDependencies": {
+    "c": "1.0.0"
+  },
+  "peerDependencies": {
+    "c": "1.0.0"
+  },
+  "optionalDependencies": {
+    "d": "1.0.0"
+  }
+}
+"#,
+    );
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+
+    assert_eq!(
+        server.wait_for_hints(&pkg, 4).await,
+        vec![
+            hint(2, 27, "1 kB"),
+            hint(5, 16, "2 kB"),
+            hint(8, 16, "2 kB"),
+            hint(11, 16, "3 kB"),
+        ]
+    );
+    let requested = api.requested().await;
+    assert!(requested.contains(&"@babel/core@7.24.0".to_owned()));
+    assert_eq!(
+        requested.iter().filter(|q| *q == "c@1.0.0").count(),
+        1,
+        "{requested:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ignores_json_files_not_named_package_json() {
+    let api = FakeApi::with_sizes(&[("a@1.0.0", 1000)]).await;
+    let project = TestProject::new();
+    // Each ignored file depends on its own package, so a request for any of
+    // them would show up in `requested()`.
+    let manifest = |name: &str| format!("{{\"dependencies\": {{\"{name}\": \"1.0.0\"}}}}");
+    let tsconfig = project.write("tsconfig.json", &manifest("x"));
+    let nested = project.write("nested/my-package.json", &manifest("y"));
+    let backup = project.write("package.json.bak", &manifest("z"));
+    let pkg = project.write("package.json", &manifest("a"));
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    for ignored in [&tsconfig, &nested, &backup] {
+        server.open(ignored).await;
+    }
+    // Synchronization point: once the real package.json has its hint, the
+    // server has handled everything opened before it.
+    server.open(&pkg).await;
+    server.wait_for_hints(&pkg, 1).await;
+
+    assert_eq!(api.requested().await, vec!["a@1.0.0"]);
+    for ignored in [&tsconfig, &nested, &backup] {
+        assert_eq!(server.inlay_hints(ignored).await, vec![]);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn hints_follow_unsaved_edits_without_new_requests() {
+    let api = FakeApi::with_sizes(&[("a@1.0.0", 1000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", ONE_DEPENDENCY);
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    assert_eq!(
+        server.wait_for_hints(&pkg, 1).await,
+        vec![hint(2, 16, "1 kB")]
+    );
+
+    let edited = ONE_DEPENDENCY.replace(
+        "  \"dependencies\"",
+        "  \"name\": \"x\",\n  \"dependencies\"",
+    );
+    server.change(&pkg, &edited).await;
+
+    assert_eq!(server.inlay_hints(&pkg).await, vec![hint(3, 16, "1 kB")]);
+    assert_eq!(api.requested().await.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn save_fetches_only_new_dependencies() {
+    let api = FakeApi::with_sizes(&[("a@1.0.0", 1000), ("b@2.0.0", 2000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", ONE_DEPENDENCY);
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    server.wait_for_hints(&pkg, 1).await;
+
+    let edited = "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": \"2.0.0\"\n  }\n}\n";
+    server.change(&pkg, edited).await;
+    server.save(&pkg).await;
+
+    assert_eq!(
+        server.wait_for_hints(&pkg, 2).await,
+        vec![hint(2, 17, "1 kB"), hint(3, 16, "2 kB")]
+    );
+    assert_eq!(api.requested().await, vec!["a@1.0.0", "b@2.0.0"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_json_while_typing_hides_hints_until_fixed() {
+    let api = FakeApi::with_sizes(&[("a@1.0.0", 1000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", ONE_DEPENDENCY);
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    server.wait_for_hints(&pkg, 1).await;
+
+    server
+        .change(
+            &pkg,
+            "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": ",
+        )
+        .await;
+    assert_eq!(server.inlay_hints(&pkg).await, vec![]);
+
+    server.change(&pkg, ONE_DEPENDENCY).await;
+    assert_eq!(server.inlay_hints(&pkg).await, vec![hint(2, 16, "1 kB")]);
+    assert_eq!(api.requested().await, vec!["a@1.0.0"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn edited_spec_hides_hint_until_saved() {
+    let api = FakeApi::with_sizes(&[("a@1.0.0", 1000), ("a@2.0.0", 2000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", ONE_DEPENDENCY);
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    server.wait_for_hints(&pkg, 1).await;
+
+    server
+        .change(&pkg, &ONE_DEPENDENCY.replace("1.0.0", "2.0.0"))
+        .await;
+    assert_eq!(server.inlay_hints(&pkg).await, vec![]);
+
+    server.save(&pkg).await;
+    assert_eq!(
+        server.wait_for_hints(&pkg, 1).await,
+        vec![hint(2, 16, "2 kB")]
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn closed_document_returns_no_hints() {
+    let api = FakeApi::with_sizes(&[("a@1.0.0", 1000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", ONE_DEPENDENCY);
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    server.wait_for_hints(&pkg, 1).await;
+
+    server.close(&pkg).await;
+
+    assert_eq!(server.inlay_hints(&pkg).await, vec![]);
+    server.shutdown().await;
+}

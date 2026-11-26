@@ -160,6 +160,7 @@ pub struct TestServer {
     stdin: Arc<AsyncMutex<ChildStdin>>,
     shared: Arc<Shared>,
     next_id: u64,
+    next_version: i32,
 }
 
 impl TestServer {
@@ -189,6 +190,7 @@ impl TestServer {
             stdin,
             shared,
             next_id: 1,
+            next_version: 1,
         };
         server
             .request(
@@ -208,16 +210,55 @@ impl TestServer {
     /// Sends `textDocument/didOpen` with the file's current text from disk.
     pub async fn open(&mut self, path: &Path) {
         let text = std::fs::read_to_string(path).expect("read file to open");
+        self.open_text(path, &text).await;
+    }
+
+    /// Sends `textDocument/didOpen` with the given text; nothing is read from
+    /// disk, so `path` need not exist.
+    pub async fn open_text(&mut self, path: &Path, text: &str) {
+        let version = self.next_version();
         self.notify(
             "textDocument/didOpen",
             json!({
                 "textDocument": {
                     "uri": file_uri(path),
                     "languageId": "json",
-                    "version": 1,
+                    "version": version,
                     "text": text,
                 }
             }),
+        )
+        .await;
+    }
+
+    /// Sends `textDocument/didChange` replacing the whole text (full sync),
+    /// like an unsaved edit in the editor: nothing is written to disk.
+    pub async fn change(&mut self, path: &Path, new_text: &str) {
+        let version = self.next_version();
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": file_uri(path), "version": version },
+                "contentChanges": [{ "text": new_text }],
+            }),
+        )
+        .await;
+    }
+
+    /// Sends `textDocument/didSave`, without the text.
+    pub async fn save(&mut self, path: &Path) {
+        self.notify(
+            "textDocument/didSave",
+            json!({ "textDocument": { "uri": file_uri(path) } }),
+        )
+        .await;
+    }
+
+    /// Sends `textDocument/didClose`.
+    pub async fn close(&mut self, path: &Path) {
+        self.notify(
+            "textDocument/didClose",
+            json!({ "textDocument": { "uri": file_uri(path) } }),
         )
         .await;
     }
@@ -311,6 +352,13 @@ impl TestServer {
             .expect("server did not exit in time")
             .expect("wait for server");
         assert!(status.success(), "server exited with {status}");
+    }
+
+    /// Document versions only ever grow, across every document of the session.
+    fn next_version(&mut self) -> i32 {
+        let version = self.next_version;
+        self.next_version += 1;
+        version
     }
 
     fn log_messages(&self) -> Vec<String> {
