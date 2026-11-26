@@ -7,46 +7,79 @@ use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, InitializeParams, InitializeResult, InlayHint, InlayHintParams,
-    MessageType, OneOf, Position, ServerCapabilities, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncOptions, Uri,
+    MessageType, OneOf, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, Uri,
 };
 use tower_lsp_server::{Client, LanguageServer};
 
 use crate::Config;
 use crate::bundlephobia::Bundlephobia;
+use crate::changes::Changes;
 use crate::disk_cache::DiskCache;
 use crate::documents::{Documents, Refresh, is_package_json};
+use crate::settling::{Settling, whole_document};
 use crate::sizes::Sizes;
 
 /// The language server: tracks the open `package.json` documents and serves
 /// their size hints.
 pub(crate) struct Backend {
     client: Client,
-    documents: Documents,
+    documents: Arc<Documents>,
     sizes: Arc<Sizes>,
+    settling: Settling,
     workspace_roots: OnceLock<Arc<[PathBuf]>>,
 }
 
 impl Backend {
     pub(crate) fn new(client: Client, config: &Config) -> Backend {
+        let changes = Changes::new();
+        let documents = Arc::new(Documents::new(changes.clone()));
+        let sizes = Arc::new(Sizes::new(
+            client.clone(),
+            Bundlephobia::new(&config.api_url),
+            config.cache_dir.as_deref().map(DiskCache::new),
+            changes.clone(),
+        ));
         Backend {
-            documents: Documents::default(),
-            sizes: Arc::new(Sizes::new(
-                client.clone(),
-                Bundlephobia::new(&config.api_url),
-                config.cache_dir.as_deref().map(DiskCache::new),
-            )),
+            settling: Settling::new(
+                Arc::clone(&documents),
+                Arc::clone(&sizes),
+                changes,
+                config.hint_wait,
+            ),
+            documents,
+            sizes,
             client,
             workspace_roots: OnceLock::new(),
         }
     }
 
     /// Recomputes the queries of a document once its lockfile has been read,
-    /// then starts the fetches they need.
+    /// then starts the fetches they need. The sizes know every query before
+    /// the document stops counting as computing them, so a request held for
+    /// the document never finds a query nobody is fetching yet.
     async fn update_queries(&self, refresh: Refresh) {
         let locked = self.locked_versions(refresh.uri()).await;
         let queries = self.documents.finish_refresh(&refresh, locked.as_ref());
         self.sizes.request(queries);
+        self.documents.complete_refresh(&refresh);
+    }
+
+    /// Sends one `workspace/inlayHint/refresh` once the document at `uri` has
+    /// settled, from a task of its own so that the handler that calls this is
+    /// not held. Sizes that arrive after the wait limit are not refreshed;
+    /// they show on the next edit, save or reopen. Nothing is sent when the
+    /// client does not support refreshing.
+    fn refresh_once_settled(&self, uri: Uri) {
+        if !self.sizes.refresh_supported() {
+            return;
+        }
+        let settling = self.settling.clone();
+        let sizes = Arc::clone(&self.sizes);
+        tokio::spawn(async move {
+            settling.wait(&uri, &whole_document()).await;
+            sizes.refresh_hints().await;
+        });
     }
 
     /// The versions pinned by the lockfile of the package.json at `uri`. A
@@ -152,8 +185,10 @@ impl LanguageServer for Backend {
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        if let Some(refresh) = self.documents.start_refresh(&params.text_document.uri) {
+        let uri = params.text_document.uri;
+        if let Some(refresh) = self.documents.start_refresh(&uri) {
             self.update_queries(refresh).await;
+            self.refresh_once_settled(uri);
         }
     }
 
@@ -161,17 +196,33 @@ impl LanguageServer for Backend {
         self.documents.close(&params.text_document.uri);
     }
 
+    /// Answers with the hints of the requested range, after waiting for the
+    /// sizes behind them: while the document's queries are being computed, or
+    /// any dependency in the range has a size still being fetched, the answer
+    /// is held, for at most the configured wait limit. It then contains
+    /// whatever is known at that moment.
+    ///
+    /// Zed keeps hints in chunks of 50 lines, and on `workspace/inlayHint/refresh`
+    /// it drops this server's hints from every chunk but asks again only for
+    /// the chunks on screen. It then counts the server as asked for the whole
+    /// file, so a chunk that was off screen stays without its sizes until the
+    /// text changes. Refreshing whenever a size arrives would therefore erase
+    /// the hints of the chunks the user has not scrolled to yet. Instead, the
+    /// first answer for a chunk is made complete, and a refresh is sent only
+    /// after a save, see [`Backend::refresh_once_settled`].
+    ///
+    /// Cancel safe: Zed may cancel the request, which drops this future and
+    /// stops the wait.
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
-        let range = params.range;
+        let uri = &params.text_document.uri;
+        self.settling.wait(uri, &params.range).await;
         let hints = self
             .documents
-            .entries(&params.text_document.uri)
+            .hint_queries(uri, &params.range)
             .into_iter()
-            .filter_map(|(entry, query)| {
+            .filter_map(|(position, query)| {
                 let gzip = self.sizes.gzip(&query)?;
-                let position =
-                    Position::new(entry.hint_position.line, entry.hint_position.character);
-                (range.start <= position && position <= range.end).then(|| InlayHint {
+                Some(InlayHint {
                     position,
                     label: format_size(gzip).into(),
                     kind: None,

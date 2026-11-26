@@ -226,12 +226,12 @@ async fn resaving_a_known_spec_refreshes_hints() {
         .await;
     server.save(&pkg).await;
     server.wait_for_hints(&pkg, 1).await;
-    server.wait_for_refresh(2).await;
+    server.wait_for_refresh(1).await;
 
     server.change(&pkg, ONE_DEPENDENCY).await;
     server.save(&pkg).await;
 
-    server.wait_for_refresh(3).await;
+    server.wait_for_refresh(2).await;
     assert_eq!(server.inlay_hints(&pkg).await, vec![hint(2, 16, "1 kB")]);
     assert_eq!(api.requested().await, vec!["a@1.0.0", "a@2.0.0"]);
     server.shutdown().await;

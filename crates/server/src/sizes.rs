@@ -8,6 +8,7 @@ use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::MessageType;
 
 use crate::bundlephobia::{Bundlephobia, FetchError};
+use crate::changes::Changes;
 use crate::disk_cache::{DiskCache, DiskCacheError};
 use crate::limiter::RateLimiter;
 use crate::lock::lock;
@@ -24,6 +25,7 @@ const MAX_ATTEMPTS_WHILE_RATE_LIMITED: usize = 3;
 
 /// What the session knows about one query.
 enum SizeState {
+    /// A fetch for this query is running or waiting to retry.
     Pending,
     Known(u64),
     /// The API has no size for this query (a 4xx answer other than 408 and
@@ -38,8 +40,8 @@ enum SizeState {
 const REFRESH_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where the `workspace/inlayHint/refresh` requests stand. A refresh sent
-/// after a size became known shows it, so requests that come in while one is
-/// in flight need only one more refresh between them.
+/// after the sizes became known shows them, so requests that come in while
+/// one is in flight need only one more refresh between them.
 enum RefreshState {
     Idle,
     InFlight,
@@ -78,8 +80,9 @@ impl RefreshState {
     }
 }
 
-/// Session state of every query: starts fetches and tells the client to
-/// refresh its hints when a size arrives or a document asks for known sizes.
+/// Session state of every query: starts fetches, signals every change of a
+/// query's state, and sends the client's hint refresh requests on behalf of
+/// whoever decides when a refresh is due.
 pub(crate) struct Sizes {
     states: Mutex<HashMap<PackageQuery, SizeState>>,
     refresh: Mutex<RefreshState>,
@@ -88,13 +91,17 @@ pub(crate) struct Sizes {
     disk_cache: Option<DiskCache>,
     client: Client,
     refresh_supported: AtomicBool,
+    changes: Changes,
 }
 
 impl Sizes {
+    /// No query has a state. `changes` is signalled whenever a query gets a
+    /// size, is found to have none, or is forgotten.
     pub(crate) fn new(
         client: Client,
         bundlephobia: Bundlephobia,
         disk_cache: Option<DiskCache>,
+        changes: Changes,
     ) -> Sizes {
         Sizes {
             states: Mutex::new(HashMap::new()),
@@ -108,6 +115,7 @@ impl Sizes {
             disk_cache,
             client,
             refresh_supported: AtomicBool::new(false),
+            changes,
         }
     }
 
@@ -115,6 +123,11 @@ impl Sizes {
     /// requests; until told otherwise, it does not.
     pub(crate) fn set_refresh_supported(&self, supported: bool) {
         self.refresh_supported.store(supported, Ordering::Relaxed);
+    }
+
+    /// Whether the client accepts `workspace/inlayHint/refresh` requests.
+    pub(crate) fn refresh_supported(&self) -> bool {
+        self.refresh_supported.load(Ordering::Relaxed)
     }
 
     /// The gzip size in bytes, if it has been fetched.
@@ -125,20 +138,21 @@ impl Sizes {
         }
     }
 
+    /// Whether a fetch for the query is running or waiting to retry, so that
+    /// its size may still arrive.
+    pub(crate) fn is_pending(&self, query: &PackageQuery) -> bool {
+        matches!(lock(&self.states).get(query), Some(SizeState::Pending))
+    }
+
     /// Starts a background fetch for each query the session has no state for: not
-    /// requested yet, or failed transiently. If any query already has its size,
-    /// also asks the client to refresh its hints: the document may now point at
-    /// sizes the client has not drawn yet, such as a spec reverted to a version
-    /// fetched earlier, and no fetch will finish to trigger that refresh.
+    /// requested yet, or failed transiently. Each of them is pending from the
+    /// moment this returns.
     pub(crate) fn request(self: &Arc<Self>, queries: impl IntoIterator<Item = PackageQuery>) {
         let mut fresh = Vec::new();
-        let mut any_known = false;
         {
             let mut states = lock(&self.states);
             for query in queries {
-                if let Some(state) = states.get(&query) {
-                    any_known |= matches!(state, SizeState::Known(_));
-                } else {
+                if !states.contains_key(&query) {
                     states.insert(query.clone(), SizeState::Pending);
                     fresh.push(query);
                 }
@@ -147,10 +161,6 @@ impl Sizes {
         for query in fresh {
             let sizes = Arc::clone(self);
             tokio::spawn(async move { sizes.fetch(query).await });
-        }
-        if any_known && self.refresh_supported.load(Ordering::Relaxed) {
-            let sizes = Arc::clone(self);
-            tokio::spawn(async move { sizes.refresh_hints().await });
         }
     }
 
@@ -161,13 +171,13 @@ impl Sizes {
     /// not.
     async fn fetch(&self, query: PackageQuery) {
         if let Some(bytes) = self.read_from_disk(&query).await {
-            self.publish(query, bytes).await;
+            self.set(query, SizeState::Known(bytes));
             return;
         }
         match self.request_size_retrying_rate_limits(&query).await {
             Ok(bytes) => {
                 self.write_to_disk(&query, bytes).await;
-                self.publish(query, bytes).await;
+                self.set(query, SizeState::Known(bytes));
             }
             Err(err) => {
                 let message = format!("{query}: {err}");
@@ -216,11 +226,6 @@ impl Sizes {
         result
     }
 
-    async fn publish(&self, query: PackageQuery, bytes: u64) {
-        self.set(query, SizeState::Known(bytes));
-        self.refresh_hints().await;
-    }
-
     /// The size kept on disk for `query`. A failure is logged and counts as a
     /// missing entry.
     async fn read_from_disk(&self, query: &PackageQuery) -> Option<u64> {
@@ -266,10 +271,12 @@ impl Sizes {
 
     fn set(&self, query: PackageQuery, state: SizeState) {
         lock(&self.states).insert(query, state);
+        self.changes.signal();
     }
 
     fn forget(&self, query: &PackageQuery) {
         lock(&self.states).remove(query);
+        self.changes.signal();
     }
 
     /// Asks the client to refresh its hints, unless it does not support that.
@@ -279,8 +286,8 @@ impl Sizes {
     /// burst of requests in between. A client that has not answered within
     /// [`REFRESH_REPLY_TIMEOUT`] is treated as having answered, and the
     /// timeout is logged.
-    async fn refresh_hints(&self) {
-        if !self.refresh_supported.load(Ordering::Relaxed) {
+    pub(crate) async fn refresh_hints(&self) {
+        if !self.refresh_supported() {
             return;
         }
         refresh_until_settled(

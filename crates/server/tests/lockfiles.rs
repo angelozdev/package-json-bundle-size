@@ -183,7 +183,6 @@ async fn lockfile_change_is_picked_up_on_save() {
     let mut server = TestServer::start(&api.uri(), project.root()).await;
     server.open(&pkg).await;
     server.wait_for_hints(&pkg, 1).await;
-    server.wait_for_refresh(1).await;
 
     project.write(
         "package-lock.json",
@@ -191,7 +190,7 @@ async fn lockfile_change_is_picked_up_on_save() {
     );
     server.save(&pkg).await;
 
-    server.wait_for_refresh(2).await;
+    server.wait_for_refresh(1).await;
     assert_eq!(
         api.requested().await,
         vec!["lodash@4.18.1", "lodash@4.18.2"]

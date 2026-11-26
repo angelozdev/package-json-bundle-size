@@ -276,7 +276,8 @@ async fn service_unavailable_with_retry_after_is_rate_limited() {
         .await;
     let project = TestProject::new();
     let pkg = project.write("package.json", &package_json_with(r#"    "a": "1.0.0""#));
-    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    let mut server =
+        TestServer::start_with_args(&api.uri(), project.root(), &["--hint-wait-ms", "300"]).await;
     server.open(&pkg).await;
 
     server
@@ -333,31 +334,6 @@ async fn too_many_requests_with_an_unreadable_retry_after_pauses_for_a_minute() 
         .wait_for_log("a@1.0.0: request failed (HTTP 429, retry after 60s)")
         .await;
 
-    server.shutdown().await;
-}
-
-#[tokio::test]
-async fn hints_appear_progressively() {
-    let api = FakeApi::empty().await;
-    size_response_for("a@1.0.0", size_of(1000).set_delay(Duration::from_secs(3)))
-        .mount(&api.server)
-        .await;
-    size_response_for("b@1.0.0", size_of(2000))
-        .mount(&api.server)
-        .await;
-    let project = TestProject::new();
-    let pkg = project.write(
-        "package.json",
-        &package_json_with("    \"a\": \"1.0.0\",\n    \"b\": \"1.0.0\""),
-    );
-    let mut server = TestServer::start(&api.uri(), project.root()).await;
-    let opened_at = Instant::now();
-    server.open(&pkg).await;
-
-    let shown = server.wait_for_hints(&pkg, 1).await;
-
-    assert!(opened_at.elapsed() < Duration::from_secs(2));
-    assert_eq!(shown, vec![hint(3, 16, "2 kB")]);
     server.shutdown().await;
 }
 
@@ -445,7 +421,8 @@ async fn no_more_than_a_hundred_requests_start_within_a_window() {
     let api = FakeApi::with_sizes(&sizes).await;
     let project = TestProject::new();
     let pkg = project.write("package.json", &package_json_depending_on(&names));
-    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    let mut server =
+        TestServer::start_with_args(&api.uri(), project.root(), &["--hint-wait-ms", "500"]).await;
     server.open(&pkg).await;
 
     server.wait_for_hints(&pkg, 100).await;

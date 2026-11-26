@@ -8,6 +8,7 @@
 #![allow(dead_code, reason = "each test binary uses only part of the harness")]
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +54,47 @@ impl Hint {
                 .to_owned(),
         }
     }
+}
+
+/// A `textDocument/inlayHint` request the server has not answered yet.
+pub(crate) struct PendingHints {
+    id: u64,
+    response: oneshot::Receiver<Value>,
+}
+
+impl PendingHints {
+    /// Waits for the answer; panics on an error response.
+    pub(crate) async fn answer(self) -> Vec<Hint> {
+        let response = self.wait().await;
+        if let Some(error) = response.get("error") {
+            panic!("textDocument/inlayHint failed: {error}");
+        }
+        hints_from(&response["result"])
+    }
+
+    /// Waits for the answer, which must be an error response, and returns its code.
+    pub(crate) async fn error_code(self) -> i64 {
+        let response = self.wait().await;
+        response["error"]["code"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("expected an error response, got {response}"))
+    }
+
+    async fn wait(self) -> Value {
+        tokio::time::timeout(WAIT, self.response)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the textDocument/inlayHint response"))
+            .unwrap_or_else(|_| {
+                panic!("server closed its output before answering textDocument/inlayHint")
+            })
+    }
+}
+
+fn hints_from(result: &Value) -> Vec<Hint> {
+    result
+        .as_array()
+        .map(|hints| hints.iter().map(Hint::from_json).collect())
+        .unwrap_or_default()
 }
 
 /// A `window/logMessage` as seen by the client.
@@ -247,7 +289,23 @@ impl TestServer {
     /// Like [`TestServer::start`], with the project root announced the way
     /// `roots` says.
     pub(crate) async fn start_with_roots(api_url: &str, roots: ClientRoots<'_>) -> TestServer {
-        TestServer::start_private(api_url, roots, Duration::ZERO).await
+        TestServer::start_private(api_url, roots, Duration::ZERO, &[]).await
+    }
+
+    /// Like [`TestServer::start`], with `extra_args` added to the server's
+    /// command line, for example `["--hint-wait-ms", "500"]`.
+    pub(crate) async fn start_with_args(
+        api_url: &str,
+        workspace_root: &Path,
+        extra_args: &[&str],
+    ) -> TestServer {
+        TestServer::start_private(
+            api_url,
+            ClientRoots::WorkspaceFolder(workspace_root),
+            Duration::ZERO,
+            extra_args,
+        )
+        .await
     }
 
     /// Like [`TestServer::start`], with the client taking `reply_delay` to
@@ -262,6 +320,7 @@ impl TestServer {
             api_url,
             ClientRoots::WorkspaceFolder(workspace_root),
             reply_delay,
+            &[],
         )
         .await
     }
@@ -270,10 +329,17 @@ impl TestServer {
         api_url: &str,
         roots: ClientRoots<'_>,
         refresh_reply_delay: Duration,
+        extra_args: &[&str],
     ) -> TestServer {
         let cache = TempDir::new().expect("create temp cache dir");
-        let mut server =
-            TestServer::launch(api_url, roots, cache.path(), refresh_reply_delay).await;
+        let mut server = TestServer::launch(
+            api_url,
+            roots,
+            cache.path(),
+            refresh_reply_delay,
+            extra_args,
+        )
+        .await;
         server.private_cache = Some(cache);
         server
     }
@@ -290,6 +356,7 @@ impl TestServer {
             ClientRoots::WorkspaceFolder(workspace_root),
             cache_dir,
             Duration::ZERO,
+            &[],
         )
         .await
     }
@@ -307,6 +374,7 @@ impl TestServer {
             ClientRoots::WorkspaceFolder(workspace_root),
             cache_dir,
             reply_delay,
+            &[],
         )
         .await
     }
@@ -316,11 +384,13 @@ impl TestServer {
         roots: ClientRoots<'_>,
         cache_dir: &Path,
         refresh_reply_delay: Duration,
+        extra_args: &[&str],
     ) -> TestServer {
         let mut child = Command::new(env!("CARGO_BIN_EXE_package-json-bundle-size-lsp"))
             .args(["--api-url", api_url])
             .arg("--cache-dir")
             .arg(cache_dir)
+            .args(extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -420,22 +490,47 @@ impl TestServer {
 
     /// Asks once for the hints of the whole document.
     pub(crate) async fn inlay_hints(&mut self, path: &Path) -> Vec<Hint> {
-        let result = self
-            .request(
+        self.inlay_hints_in_lines(path, 0..100_000).await
+    }
+
+    /// Asks once for the hints that start on `lines`, the end excluded.
+    pub(crate) async fn inlay_hints_in_lines(
+        &mut self,
+        path: &Path,
+        lines: Range<u32>,
+    ) -> Vec<Hint> {
+        self.send_inlay_hint_request(path, lines)
+            .await
+            .answer()
+            .await
+    }
+
+    /// Sends a request for the hints that start on `lines`, the end excluded,
+    /// without waiting for the answer.
+    pub(crate) async fn send_inlay_hint_request(
+        &mut self,
+        path: &Path,
+        lines: Range<u32>,
+    ) -> PendingHints {
+        let (id, response) = self
+            .send_request(
                 "textDocument/inlayHint",
                 json!({
                     "textDocument": { "uri": file_uri(path) },
                     "range": {
-                        "start": { "line": 0, "character": 0 },
-                        "end": { "line": 100_000, "character": 0 },
+                        "start": { "line": lines.start, "character": 0 },
+                        "end": { "line": lines.end, "character": 0 },
                     },
                 }),
             )
             .await;
-        result
-            .as_array()
-            .map(|hints| hints.iter().map(Hint::from_json).collect())
-            .unwrap_or_default()
+        PendingHints { id, response }
+    }
+
+    /// Sends `$/cancelRequest` for a request that has not been answered.
+    pub(crate) async fn cancel(&mut self, request: &PendingHints) {
+        self.notify("$/cancelRequest", json!({ "id": request.id }))
+            .await;
     }
 
     /// Asks every 50 ms until the document has at least `n` hints.
@@ -548,6 +643,24 @@ impl TestServer {
 
     /// Sends a request and returns its `result`; panics on an error response.
     async fn request(&mut self, method: &str, params: Value) -> Value {
+        let (_, response) = self.send_request(method, params).await;
+        let mut response = tokio::time::timeout(WAIT, response)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the {method} response"))
+            .unwrap_or_else(|_| panic!("server closed its output before answering {method}"));
+        if let Some(error) = response.get("error") {
+            panic!("{method} failed: {error}");
+        }
+        response["result"].take()
+    }
+
+    /// Sends a request and returns its id with the channel its response will
+    /// arrive on.
+    async fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> (u64, oneshot::Receiver<Value>) {
         let id = self.next_id;
         self.next_id += 1;
         let (reply, response) = oneshot::channel();
@@ -557,15 +670,7 @@ impl TestServer {
             .expect("pending lock")
             .insert(id, reply);
         self.send(message(Some(id), method, params)).await;
-
-        let mut response = tokio::time::timeout(WAIT, response)
-            .await
-            .unwrap_or_else(|_| panic!("timed out waiting for the {method} response"))
-            .unwrap_or_else(|_| panic!("server closed its output before answering {method}"));
-        if let Some(error) = response.get("error") {
-            panic!("{method} failed: {error}");
-        }
-        response["result"].take()
+        (id, response)
     }
 
     async fn notify(&mut self, method: &str, params: Value) {

@@ -32,13 +32,12 @@ async fn shows_gzip_size_after_dependency_line() {
             label: "25.2 kB".into()
         }]
     );
-    server.wait_for_refresh(1).await;
     assert_eq!(api.requested().await, vec!["lodash@4.17.21"]);
     server.shutdown().await;
 }
 
 #[tokio::test]
-async fn size_arriving_during_a_refresh_is_followed_by_another_refresh() {
+async fn save_settling_during_a_refresh_is_followed_by_another_refresh() {
     const SECOND_SIZE_DELAY: Duration = Duration::from_millis(300);
     const REFRESH_REPLY_DELAY: Duration = Duration::from_secs(1);
     let api = FakeApi::empty().await;
@@ -60,7 +59,7 @@ async fn size_arriving_during_a_refresh_is_followed_by_another_refresh() {
     let project = TestProject::new();
     let pkg = project.write(
         "package.json",
-        "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": \"1.0.0\"\n  }\n}\n",
+        "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\"\n  }\n}\n",
     );
     let mut server = TestServer::start_with_slow_refresh_replies(
         &api.uri(),
@@ -69,9 +68,20 @@ async fn size_arriving_during_a_refresh_is_followed_by_another_refresh() {
     )
     .await;
     server.open(&pkg).await;
+    server.wait_for_hints(&pkg, 1).await;
+    server.save(&pkg).await;
+    server.wait_for_refresh(1).await;
 
+    server
+        .change(
+            &pkg,
+            "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": \"1.0.0\"\n  }\n}\n",
+        )
+        .await;
+    server.save(&pkg).await;
     server.wait_for_hints(&pkg, 2).await;
     server.wait_for_refresh(2).await;
+    tokio::time::sleep(REFRESH_REPLY_DELAY + REFRESH_REPLY_DELAY / 2).await;
 
     assert_eq!(server.refresh_requests(), 2);
     server.shutdown().await;

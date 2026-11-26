@@ -282,8 +282,9 @@ async fn unusable_cache_dir_is_logged_and_hints_still_show() {
 }
 
 #[tokio::test]
-async fn sizes_that_arrive_during_a_refresh_share_one_follow_up_refresh() {
+async fn saves_settling_during_a_refresh_share_one_follow_up_refresh() {
     const DEPENDENCIES: usize = 20;
+    const SAVES: usize = 5;
     const REFRESH_REPLY_DELAY: Duration = Duration::from_secs(1);
     let names: Vec<String> = (0..DEPENDENCIES)
         .map(|index| format!("dep{index}"))
@@ -309,6 +310,9 @@ async fn sizes_that_arrive_during_a_refresh_share_one_follow_up_refresh() {
     .await;
     server.open(&pkg).await;
     server.wait_for_hints(&pkg, DEPENDENCIES).await;
+    for _ in 0..SAVES {
+        server.save(&pkg).await;
+    }
     server.wait_for_refresh(2).await;
     tokio::time::sleep(REFRESH_REPLY_DELAY + REFRESH_REPLY_DELAY / 2).await;
 
