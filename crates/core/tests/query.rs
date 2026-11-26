@@ -231,3 +231,32 @@ fn stale_locked_version_below_an_open_ended_range_is_ignored() {
         Some("1.0.0".into())
     );
 }
+
+#[test]
+fn locked_value_that_is_not_a_version_is_ignored_when_the_range_parses() {
+    for locked in [
+        "github.com/u/r/abc",
+        "https://codeload.github.com/u/r/tar.gz/abc",
+        "not-a-version",
+    ] {
+        let version = |spec| package_query("dep", spec, Some(locked)).unwrap().version;
+        assert_eq!(version("^1.0.0").as_deref(), Some("1.0.0"), "{locked}");
+        assert_eq!(
+            version("npm:real@^2.1.0").as_deref(),
+            Some("2.1.0"),
+            "{locked}"
+        );
+        assert_eq!(version("*"), None, "{locked}");
+    }
+}
+
+#[test]
+fn dist_tag_accepts_a_locked_value_that_is_not_a_version() {
+    assert_eq!(
+        package_query("dep", "latest", Some("github.com/u/r/abc"))
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("github.com/u/r/abc")
+    );
+}

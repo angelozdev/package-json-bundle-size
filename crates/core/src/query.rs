@@ -34,10 +34,12 @@ const ARCHIVE_SUFFIXES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 /// alias, the alias's range): a lockfile that predates an edit of the
 /// package.json is stale, and its version is ignored. Otherwise it is the
 /// minimum the range allows; dist-tags (`latest`, `next`) and wildcards ask for
-/// the latest. A range that is not semver, such as a dist-tag, or that has no
-/// bounds, such as `*`, accepts any locked version. An alias without a package
-/// name (`npm:`, `npm:@1.0.0`) or with a scope but no package name
-/// (`npm:@scope`, `npm:@latest`) yields `None`.
+/// the latest. A range that is not semver, such as a dist-tag, accepts any
+/// locked value; a range that has no bounds, such as `*`, accepts any locked
+/// version. A locked value that is not a version (a git or tarball URL) is
+/// ignored whenever the range is semver. An alias without a package name
+/// (`npm:`, `npm:@1.0.0`) or with a scope but no package name (`npm:@scope`,
+/// `npm:@latest`) yields `None`.
 ///
 /// # Examples
 ///
@@ -102,12 +104,16 @@ fn is_registry_range(range: &str) -> bool {
             .any(|suffix| range.ends_with(suffix))
 }
 
-/// Whether a locked version may stand for `range`: it satisfies it, or the two
-/// cannot be compared (a dist-tag or another non-semver range, an unparseable
-/// locked version) or the range has no bounds (`*`).
+/// Whether a locked version may stand for `range`. A range that is not semver
+/// (a dist-tag) accepts anything. Otherwise the locked value must be a semver
+/// version, which a git or tarball URL left in a lockfile is not, and it must
+/// satisfy the range, or the range must have no bounds (`*`).
 fn locked_version_fits(locked: &str, range: &str) -> bool {
-    let (Ok(range), Ok(locked)) = (Range::parse(range), Version::parse(locked)) else {
+    let Ok(range) = Range::parse(range) else {
         return true;
+    };
+    let Ok(locked) = Version::parse(locked) else {
+        return false;
     };
     is_wildcard(&range) || range.satisfies(&locked)
 }
