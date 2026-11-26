@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bundle_size_core::PackageQuery;
 use tower_lsp_server::Client;
@@ -8,7 +9,12 @@ use tower_lsp_server::ls_types::MessageType;
 
 use crate::bundlephobia::{Bundlephobia, FetchError};
 use crate::disk_cache::{DiskCache, DiskCacheError};
+use crate::limiter::RateLimiter;
 use crate::lock::lock;
+
+const MAX_CONCURRENT_REQUESTS: usize = 4;
+const MAX_REQUESTS_PER_WINDOW: usize = 100;
+const REQUEST_WINDOW: Duration = Duration::from_secs(300);
 
 /// What the session knows about one query.
 enum SizeState {
@@ -25,6 +31,7 @@ enum SizeState {
 pub(crate) struct Sizes {
     states: Mutex<HashMap<PackageQuery, SizeState>>,
     bundlephobia: Bundlephobia,
+    limiter: RateLimiter,
     disk_cache: Option<DiskCache>,
     client: Client,
     refresh_supported: AtomicBool,
@@ -39,6 +46,11 @@ impl Sizes {
         Sizes {
             states: Mutex::new(HashMap::new()),
             bundlephobia,
+            limiter: RateLimiter::new(
+                MAX_CONCURRENT_REQUESTS,
+                MAX_REQUESTS_PER_WINDOW,
+                REQUEST_WINDOW,
+            ),
             disk_cache,
             client,
             refresh_supported: AtomicBool::new(false),
@@ -90,13 +102,15 @@ impl Sizes {
 
     /// Looks the query up on disk and, failing that, asks the API. A size from
     /// the API is stored on disk before it becomes visible, so any size a
-    /// client has seen is already kept for the next session.
+    /// client has seen is already kept for the next session. Only a request
+    /// to the API counts against the rate limit; a size read from disk does
+    /// not.
     async fn fetch(&self, query: PackageQuery) {
         if let Some(bytes) = self.read_from_disk(&query).await {
             self.publish(query, bytes).await;
             return;
         }
-        match self.bundlephobia.gzip_size(&query).await {
+        match self.request_size(&query).await {
             Ok(bytes) => {
                 self.write_to_disk(&query, bytes).await;
                 self.publish(query, bytes).await;
@@ -107,6 +121,19 @@ impl Sizes {
                 self.client.log_message(MessageType::LOG, message).await;
             }
         }
+    }
+
+    /// Asks the API for the size once the rate limiter allows a request. If
+    /// the API says it is limiting the request rate, every request that has
+    /// not started yet is paused for as long as it asks. The pause is set
+    /// before the permit is released, so no waiting request slips through.
+    async fn request_size(&self, query: &PackageQuery) -> Result<u64, FetchError> {
+        let _permit = self.limiter.acquire().await;
+        let result = self.bundlephobia.gzip_size(query).await;
+        if let Err(FetchError::RateLimited { retry_after, .. }) = &result {
+            self.limiter.pause_for(*retry_after);
+        }
+        result
     }
 
     async fn publish(&self, query: PackageQuery, bytes: u64) {
@@ -150,6 +177,7 @@ impl Sizes {
         match err {
             FetchError::Unavailable { .. } => self.set(query, SizeState::Unavailable),
             FetchError::RetryableStatus { .. }
+            | FetchError::RateLimited { .. }
             | FetchError::Request(_)
             | FetchError::InvalidResponse
             | FetchError::ClientUnavailable(_) => self.forget(&query),

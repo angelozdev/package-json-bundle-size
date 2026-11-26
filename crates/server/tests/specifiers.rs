@@ -7,11 +7,17 @@
 
 mod support;
 
+use std::time::Duration;
+
 use support::{FakeApi, Hint, TestProject, TestServer, package_param};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, Request, ResponseTemplate};
+
+/// A 429 pauses every request that has not started yet, so the answer comes
+/// late enough for the other requests of the same test to have started.
+const THROTTLED_ANSWER_DELAY: Duration = Duration::from_millis(300);
 
 /// One dependency, on line 2, with its hint at the end of that line.
 const ONE_DEPENDENCY: &str = "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\"\n  }\n}\n";
@@ -264,15 +270,12 @@ async fn ok_response_without_a_size_is_transient() {
 #[tokio::test]
 async fn status_decides_between_unavailable_and_transient() {
     let api = FakeApi::empty().await;
-    let status_named_by_package = |request: &Request| {
-        let package = package_param(request).unwrap_or_default();
-        let status = match package.as_str() {
-            "forbidden@1.0.0" => 403,
-            "timeout@1.0.0" => 408,
-            _ => 429,
+    let status_named_by_package =
+        |request: &Request| match package_param(request).unwrap_or_default().as_str() {
+            "forbidden@1.0.0" => ResponseTemplate::new(403),
+            "timeout@1.0.0" => ResponseTemplate::new(408),
+            _ => ResponseTemplate::new(429).set_delay(THROTTLED_ANSWER_DELAY),
         };
-        ResponseTemplate::new(status)
-    };
     Mock::given(method("GET"))
         .and(path("/api/size"))
         .respond_with(status_named_by_package)
@@ -295,7 +298,7 @@ async fn status_decides_between_unavailable_and_transient() {
         .wait_for_log("timeout@1.0.0: request failed (HTTP 408)")
         .await;
     server
-        .wait_for_log("throttled@1.0.0: request failed (HTTP 429)")
+        .wait_for_log("throttled@1.0.0: request failed (HTTP 429, retry after 60s)")
         .await;
     server.shutdown().await;
 }
