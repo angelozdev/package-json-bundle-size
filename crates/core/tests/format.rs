@@ -1,16 +1,35 @@
+use bundle_size_core::format_size;
+
 #[test]
-fn formats_like_bundlephobia() {
-    for (bytes, label) in [
-        (0, "0 B"),
-        (312, "312 B"),
-        (999, "999 B"),
-        (1000, "1 kB"),   // ≥1000 switches to kB, but divides by 1024
-        (1280, "1.3 kB"), // 1.25 → rounds half up (JS toFixed), not half to even
-        (25600, "25 kB"), // no trailing ".0"
-        (25788, "25.2 kB"),
-        (294470, "287.6 kB"),
-        (1189560, "1.1 MB"), // ≥1_000_000 switches to MB, divides by 1024²
-    ] {
-        assert_eq!(bundle_size_core::format_size(bytes), label, "{bytes} bytes");
-    }
+fn bytes_below_a_thousand_are_shown_as_is() {
+    assert_eq!(format_size(0), "0 B");
+    assert_eq!(format_size(312), "312 B");
+    assert_eq!(format_size(999), "999 B");
+}
+
+#[test]
+fn a_thousand_bytes_switches_to_kb_but_divides_by_1024() {
+    assert_eq!(format_size(1000), "1 kB");
+}
+
+#[test]
+fn ties_round_half_up_like_js_to_fixed_not_half_to_even() {
+    let one_point_two_five_kb = 1280;
+    assert_eq!(format_size(one_point_two_five_kb), "1.3 kB");
+}
+
+#[test]
+fn whole_numbers_have_no_trailing_zero_decimal() {
+    assert_eq!(format_size(25600), "25 kB");
+}
+
+#[test]
+fn kb_values_keep_one_decimal() {
+    assert_eq!(format_size(25788), "25.2 kB");
+    assert_eq!(format_size(294470), "287.6 kB");
+}
+
+#[test]
+fn a_million_bytes_switches_to_mb_and_divides_by_1024_squared() {
+    assert_eq!(format_size(1189560), "1.1 MB");
 }

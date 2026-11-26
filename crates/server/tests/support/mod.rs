@@ -1,8 +1,10 @@
 //! Integration-test harness shared by every test binary of this crate: a fake
 //! bundlephobia API, a temporary project directory, and a driver that talks LSP
 //! over stdio to the real language server process.
+//!
+//! Each test binary compiles this module on its own and uses only a part of
+//! it, hence the `dead_code` allowance.
 
-// Each test binary compiles this module on its own and uses only a part of it.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -485,15 +487,39 @@ async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Option<Value>
 }
 
 /// Wakes everyone waiting for a response once the reader ends, whether it ran
-/// out of output or panicked on a malformed message.
+/// out of output or panicked on a malformed message: dropping the senders makes
+/// each waiting `request` fail right away.
 struct ReleasePendingOnDrop(Arc<Shared>);
 
 impl Drop for ReleasePendingOnDrop {
     fn drop(&mut self) {
-        // Dropping the senders makes each waiting `request` fail right away.
         if let Ok(mut pending) = self.0.pending.lock() {
             pending.clear();
         }
+    }
+}
+
+/// Counts refresh requests and answers every request of the server with
+/// `null`. A failed write is ignored: it means the server is gone, and the
+/// read loop ends on EOF.
+async fn answer_server_request(
+    shared: &Shared,
+    stdin: &AsyncMutex<ChildStdin>,
+    method: &str,
+    id: &Value,
+) {
+    if method == REFRESH_METHOD {
+        shared.refresh_requests.fetch_add(1, Ordering::SeqCst);
+    }
+    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": null });
+    let _ = send(stdin, &reply).await;
+}
+
+/// Hands a response of the server to the `request` awaiting that id, if any.
+fn deliver_response(shared: &Shared, id: u64, message: Value) {
+    let waiting = shared.pending.lock().expect("pending lock").remove(&id);
+    if let Some(waiting) = waiting {
+        let _ = waiting.send(message);
     }
 }
 
@@ -506,27 +532,17 @@ async fn read_loop(
     while let Some(message) = read_message(&mut stdout).await {
         let method = message.get("method").and_then(Value::as_str);
         match (method, message.get("id")) {
-            // A request from the server: count refreshes, answer `null`.
             (Some(method), Some(id)) => {
-                if method == REFRESH_METHOD {
-                    shared.refresh_requests.fetch_add(1, Ordering::SeqCst);
-                }
-                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": null });
-                // A failed write means the server is gone; the loop ends on EOF.
-                let _ = send(&stdin, &reply).await;
+                answer_server_request(&shared, &stdin, method, id).await;
             }
             (Some(_), None) => shared
                 .notifications
                 .lock()
                 .expect("notifications lock")
                 .push(message),
-            // A response to one of our requests.
             (None, Some(id)) => {
-                let reply = id
-                    .as_u64()
-                    .and_then(|id| shared.pending.lock().expect("pending lock").remove(&id));
-                if let Some(reply) = reply {
-                    let _ = reply.send(message);
+                if let Some(id) = id.as_u64() {
+                    deliver_response(&shared, id, message);
                 }
             }
             (None, None) => {}

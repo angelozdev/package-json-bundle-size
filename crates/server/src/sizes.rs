@@ -13,6 +13,7 @@ use crate::bundlephobia::Bundlephobia;
 enum SizeState {
     Pending,
     Known(u64),
+    /// The fetch failed; the session does not try that query again.
     Unavailable,
 }
 
@@ -73,7 +74,6 @@ impl Sizes {
                 self.refresh_hints().await;
             }
             Err(err) => {
-                // Every failure is final for the session, for now.
                 self.set(query, SizeState::Unavailable);
                 self.client
                     .log_message(MessageType::LOG, format!("size unavailable: {err}"))

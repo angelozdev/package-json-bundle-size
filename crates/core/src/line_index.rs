@@ -10,10 +10,8 @@ impl<'a> LineIndex<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
         let bytes = text.as_bytes();
         let mut line_starts = vec![0];
-        for (i, &byte) in bytes.iter().enumerate() {
-            // LSP line terminators: "\n", "\r\n" and a lone "\r".
-            let ends_line = byte == b'\n' || (byte == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
-            if ends_line {
+        for i in 0..bytes.len() {
+            if ends_line_at(bytes, i) {
                 line_starts.push(i + 1);
             }
         }
@@ -31,4 +29,11 @@ impl<'a> LineIndex<'a> {
             character: character as u32,
         }
     }
+}
+
+/// Whether the byte at `index` ends a line by LSP rules: `\n`, `\r\n` (at
+/// its `\n`) or a lone `\r`.
+fn ends_line_at(bytes: &[u8], index: usize) -> bool {
+    let is_lone_carriage_return = bytes[index] == b'\r' && bytes.get(index + 1) != Some(&b'\n');
+    bytes[index] == b'\n' || is_lone_carriage_return
 }

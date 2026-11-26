@@ -50,8 +50,8 @@ fn comma_after_spaces_on_the_same_line_goes_after_the_comma() {
         .into_iter()
         .map(|entry| entry.hint_position.character)
         .collect();
-    // `{"dependencies": {"a": "1.0.0"` is 30 chars; then " \t," ends at 33.
-    assert_eq!(positions[0], 33);
+    let just_after_the_comma = text.find(',').unwrap() + 1;
+    assert_eq!(positions[0] as usize, just_after_the_comma);
 }
 
 #[test]
@@ -100,14 +100,14 @@ fn hint_goes_after_trailing_comma() {
 }
 
 #[test]
-fn columns_are_utf16_units() {
-    // 😀 = 4 bytes y 2 unidades UTF-16: en bytes daría 49, en chars 46, en UTF-16 47
+fn an_emoji_before_the_hint_counts_as_two_columns_not_four_bytes_or_one_char() {
     let text = r#"{"description":"😀","dependencies":{"a":"1.0.0"}}"#;
+    let column_in_utf16_units = 47;
     assert_eq!(
         dependency_entries(text)[0].hint_position,
         Position {
             line: 0,
-            character: 47
+            character: column_in_utf16_units
         }
     );
 }
@@ -134,7 +134,10 @@ fn parse_dependency_entries_is_none_when_the_text_does_not_parse() {
         None
     );
     assert_eq!(parse_dependency_entries(""), None);
-    // Valid JSON, but no root object.
+}
+
+#[test]
+fn parse_dependency_entries_is_none_for_valid_json_without_a_root_object() {
     assert_eq!(parse_dependency_entries("[]"), None);
 }
 

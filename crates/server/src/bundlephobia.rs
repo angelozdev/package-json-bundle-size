@@ -5,8 +5,8 @@ use bundle_size_core::PackageQuery;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
 
-// Bundlephobia treats user agents containing words like "bot" or "curl" as bots
-// and rate-limits them harder, so keep this string free of those.
+/// Bundlephobia treats user agents containing words like "bot" or "curl" as
+/// bots and rate-limits them harder, so keep this string free of those.
 const USER_AGENT: &str = concat!("package-json-bundle-size-lsp/", env!("CARGO_PKG_VERSION"));
 const USER_HEADER: &str = "x-bundlephobia-user";
 const USER_NAME: &str = "package-json-bundle-size-lsp";

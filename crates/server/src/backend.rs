@@ -39,14 +39,14 @@ impl LanguageServer for Backend {
             == Some(true);
         self.sizes.set_refresh_supported(refresh_supported);
 
+        let save_without_text = true.into();
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 text_document_sync: Some(TextDocumentSyncCapability::Options(
                     TextDocumentSyncOptions {
                         open_close: Some(true),
                         change: Some(TextDocumentSyncKind::FULL),
-                        // Without the text: the server keeps what `didChange` sent.
-                        save: Some(true.into()),
+                        save: Some(save_without_text),
                         ..Default::default()
                     },
                 )),
@@ -71,15 +71,13 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
-        // Full sync: the last change carries the whole text.
-        if let Some(change) = params.content_changes.into_iter().last() {
+        if let Some(whole_document) = params.content_changes.into_iter().last() {
             self.documents
-                .change(&params.text_document.uri, change.text);
+                .change(&params.text_document.uri, whole_document.text);
         }
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        // Queries the session already knows about are not fetched again.
         let queries = self.documents.save(&params.text_document.uri);
         self.sizes.request(queries);
     }

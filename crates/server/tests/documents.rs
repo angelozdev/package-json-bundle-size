@@ -1,5 +1,7 @@
 mod support;
 
+use std::path::Path;
+
 use support::{FakeApi, Hint, TestProject, TestServer};
 
 /// One dependency, on line 2, with its hint at the end of that line.
@@ -11,6 +13,14 @@ fn hint(line: u32, character: u32, label: &str) -> Hint {
         character,
         label: label.into(),
     }
+}
+
+/// Opens `last` and waits for its first hint. The server handles messages in
+/// order, so once that hint is there, everything opened before `last` has been
+/// handled too.
+async fn open_last_and_wait_for_its_hint(server: &mut TestServer, last: &Path) {
+    server.open(last).await;
+    server.wait_for_hints(last, 1).await;
 }
 
 #[tokio::test]
@@ -66,21 +76,17 @@ async fn shows_hints_for_all_dependency_sections() {
 async fn ignores_json_files_not_named_package_json() {
     let api = FakeApi::with_sizes(&[("a@1.0.0", 1000)]).await;
     let project = TestProject::new();
-    // Each ignored file depends on its own package, so a request for any of
-    // them would show up in `requested()`.
-    let manifest = |name: &str| format!("{{\"dependencies\": {{\"{name}\": \"1.0.0\"}}}}");
-    let tsconfig = project.write("tsconfig.json", &manifest("x"));
-    let nested = project.write("nested/my-package.json", &manifest("y"));
-    let backup = project.write("package.json.bak", &manifest("z"));
-    let pkg = project.write("package.json", &manifest("a"));
+    let manifest_depending_on =
+        |name: &str| format!("{{\"dependencies\": {{\"{name}\": \"1.0.0\"}}}}");
+    let tsconfig = project.write("tsconfig.json", &manifest_depending_on("x"));
+    let nested = project.write("nested/my-package.json", &manifest_depending_on("y"));
+    let backup = project.write("package.json.bak", &manifest_depending_on("z"));
+    let pkg = project.write("package.json", &manifest_depending_on("a"));
     let mut server = TestServer::start(&api.uri(), project.root()).await;
     for ignored in [&tsconfig, &nested, &backup] {
         server.open(ignored).await;
     }
-    // Synchronization point: once the real package.json has its hint, the
-    // server has handled everything opened before it.
-    server.open(&pkg).await;
-    server.wait_for_hints(&pkg, 1).await;
+    open_last_and_wait_for_its_hint(&mut server, &pkg).await;
 
     assert_eq!(api.requested().await, vec!["a@1.0.0"]);
     for ignored in [&tsconfig, &nested, &backup] {
@@ -165,13 +171,8 @@ async fn saving_invalid_json_keeps_previous_hints() {
     server.open(&pkg).await;
     server.wait_for_hints(&pkg, 1).await;
 
-    // An autosave can land while the text is mid-keystroke and not valid JSON.
-    server
-        .change(
-            &pkg,
-            "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": ",
-        )
-        .await;
+    let text_mid_keystroke = "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": ";
+    server.change(&pkg, text_mid_keystroke).await;
     server.save(&pkg).await;
     server.change(&pkg, ONE_DEPENDENCY).await;
 

@@ -11,8 +11,11 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         (bytes as f64 / (1024.0 * 1024.0), "MB")
     };
-    // `{:.1}` rounds ties to even (1.25 -> "1.2"); JS `toFixed(1)` rounds them
-    // up, so round by hand. `f64`'s `Display` already drops a trailing ".0".
-    let rounded = (value * 10.0).round() / 10.0;
-    format!("{rounded} {unit}")
+    format!("{} {unit}", round_half_up_to_one_decimal(value))
+}
+
+/// Rounds like JS `toFixed(1)`, where ties go up; `{:.1}` would round them to
+/// even (1.25 becomes "1.2"). `f64`'s `Display` already drops a trailing ".0".
+fn round_half_up_to_one_decimal(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
 }
