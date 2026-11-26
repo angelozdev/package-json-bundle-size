@@ -76,6 +76,8 @@ A dependency that your lockfile records as a local link is skipped too, even whe
 
 Sizes come from the bundlephobia.com API (`/api/size`). The server sends at most 4 requests at a time and at most 100 per 5 minutes. If bundlephobia answers `429`, or `503` with a `Retry-After` header in seconds, new requests wait for the time it asks (one minute for a `429` without the header).
 
+Zed starts a separate server for each worktree, and each one has its own request budget and its own in-memory cache. Bundlephobia limits requests per IP address, so several worktrees opened at once can together go over the limits above. The disk cache below is shared by the servers that use the same cache directory, so a version measured by one is not requested again by the others.
+
 Results are cached:
 
 - **In memory**, for the length of the session.
