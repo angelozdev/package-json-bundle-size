@@ -52,6 +52,13 @@ jobs:
       - name: Build
         run: cargo build --release --locked --target wasm32-wasip2
 
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that every manifest has the same version
+        run: scripts/check-version.sh
+
   msrv:
     runs-on: ubuntu-latest
     steps:

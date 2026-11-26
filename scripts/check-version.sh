@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
-  echo "usage: check-version.sh <tag>" >&2
+if [ "$#" -gt 1 ]; then
+  echo "usage: check-version.sh [<tag>]" >&2
   exit 2
 fi
 
-tag=$1
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 read_version() {
@@ -21,10 +20,21 @@ read_version() {
   ' "$root/$1"
 }
 
-expected=${tag#v}
-if [ "$expected" = "$tag" ]; then
-  echo "tag '$tag' does not start with 'v'" >&2
-  exit 1
+if [ "$#" -eq 1 ]; then
+  tag=$1
+  expected=${tag#v}
+  if [ "$expected" = "$tag" ]; then
+    echo "tag '$tag' does not start with 'v'" >&2
+    exit 1
+  fi
+  source_of_expected="tag '$tag'"
+else
+  expected=$(read_version Cargo.toml workspace.package)
+  if [ -z "$expected" ]; then
+    echo "Cargo.toml: workspace version is missing" >&2
+    exit 1
+  fi
+  source_of_expected="the workspace version in Cargo.toml"
 fi
 
 status=0
@@ -32,7 +42,7 @@ check() {
   local file=$1 section=$2 actual
   actual=$(read_version "$file" "$section")
   if [ "$actual" != "$expected" ]; then
-    echo "$file: version is '${actual:-<missing>}', tag '$tag' expects '$expected'" >&2
+    echo "$file: version is '${actual:-<missing>}', expected '$expected' from $source_of_expected" >&2
     status=1
   fi
 }
