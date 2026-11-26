@@ -4,7 +4,7 @@ Bundlephobia sizes, inline in `package.json`.
 
 A [Zed](https://zed.dev) extension that shows the minified + gzipped size of each dependency as an inlay hint at the end of its line, so you see what a dependency costs without leaving the editor.
 
-<!-- SCREENSHOT PLACEHOLDER: replace this line with a screenshot of the hints in a package.json, for example ![Bundle size hints next to each dependency](assets/screenshot.png) -->
+![Bundle size hints next to each dependency in a package.json](assets/screenshot.png)
 
 ## Requires inlay hints enabled
 
