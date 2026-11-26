@@ -156,3 +156,63 @@ fn parse_dependency_entries_lists_the_same_entries_as_dependency_entries() {
         Some(dependency_entries(text))
     );
 }
+
+const BOM: char = '\u{FEFF}';
+
+fn name_and_position(text: &str) -> Vec<(String, Position)> {
+    dependency_entries(text)
+        .into_iter()
+        .map(|entry| (entry.name, entry.hint_position))
+        .collect()
+}
+
+#[test]
+fn leading_bom_is_skipped_and_only_first_line_columns_shift_by_one() {
+    let text = "{\"dependencies\": {\"a\": \"1.0.0\",\n  \"b\": \"2.0.0\"},\n  \"devDependencies\": {\n    \"c\": \"3.0.0\"\n  }\n}\n";
+    let without_bom = name_and_position(text);
+    let with_bom = name_and_position(&format!("{BOM}{text}"));
+
+    let shifted_on_the_first_line: Vec<_> = without_bom
+        .iter()
+        .map(|(name, position)| {
+            let character = position.character + u32::from(position.line == 0);
+            (
+                name.clone(),
+                Position {
+                    line: position.line,
+                    character,
+                },
+            )
+        })
+        .collect();
+    assert_eq!(without_bom.len(), 3);
+    assert_eq!(with_bom, shifted_on_the_first_line);
+    assert_ne!(with_bom, without_bom);
+}
+
+#[test]
+fn leading_bom_counts_as_one_column_before_an_emoji_on_the_first_line() {
+    let text = format!("{BOM}{{\"description\":\"😀\",\"dependencies\":{{\"a\":\"1.0.0\"}}}}");
+    assert_eq!(
+        dependency_entries(&text)[0].hint_position,
+        Position {
+            line: 0,
+            character: 48
+        }
+    );
+}
+
+#[test]
+fn leading_bom_does_not_make_the_text_unparseable() {
+    assert_eq!(
+        parse_dependency_entries(&format!("{BOM}{{}}")),
+        Some(vec![])
+    );
+    assert_eq!(parse_dependency_entries(&BOM.to_string()), None);
+}
+
+#[test]
+fn bom_anywhere_but_the_start_is_still_invalid_json() {
+    assert_eq!(parse_dependency_entries(&format!(" {BOM}{{}}")), None);
+    assert_eq!(parse_dependency_entries(&format!("{BOM}{BOM}{{}}")), None);
+}

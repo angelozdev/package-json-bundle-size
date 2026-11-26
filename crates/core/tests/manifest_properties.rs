@@ -223,6 +223,29 @@ proptest! {
     }
 
     #[test]
+    fn a_leading_bom_shifts_only_the_first_line_columns_by_one(text in arbitrary_texts()) {
+        prop_assume!(!text.starts_with('\u{FEFF}'));
+        let with_bom = format!("\u{FEFF}{text}");
+
+        let entries = dependency_entries(&text);
+        let entries_with_bom = dependency_entries(&with_bom);
+
+        prop_assert_eq!(entries.len(), entries_with_bom.len());
+        for (entry, entry_with_bom) in entries.iter().zip(&entries_with_bom) {
+            prop_assert_eq!(&entry.name, &entry_with_bom.name);
+            prop_assert_eq!(&entry.spec, &entry_with_bom.spec);
+            let first_line_shift = u32::from(entry.hint_position.line == 0);
+            prop_assert_eq!(
+                entry_with_bom.hint_position,
+                Position {
+                    line: entry.hint_position.line,
+                    character: entry.hint_position.character + first_line_shift,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn generated_manifests_round_trip(dependencies in generated_dependencies()) {
         let sections = group_by_section(&dependencies);
         let expected: Vec<(String, String)> = sections

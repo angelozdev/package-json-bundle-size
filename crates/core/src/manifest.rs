@@ -23,6 +23,10 @@ pub struct DependencyEntry {
     pub hint_position: Position,
 }
 
+/// The byte order mark some editors put at the start of a UTF-8 file. It is
+/// not part of the JSON, and takes one UTF-16 code unit of the first line.
+const BYTE_ORDER_MARK: char = '\u{FEFF}';
+
 /// The sections of package.json that list dependencies.
 const SECTIONS: [&str; 4] = [
     "dependencies",
@@ -35,7 +39,8 @@ const SECTIONS: [&str; 4] = [
 /// (`dependencies`, `devDependencies`, `peerDependencies` and
 /// `optionalDependencies`), in document order. Invalid JSON, or a document
 /// without a root object, yields nothing; so does a section that is not an
-/// object.
+/// object. A byte order mark at the start of the text is skipped, and the
+/// hint positions still count it as the first column of its line.
 ///
 /// # Examples
 ///
@@ -69,7 +74,9 @@ pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
 /// ```
 #[must_use]
 pub fn parse_dependency_entries(text: &str) -> Option<Vec<DependencyEntry>> {
-    let parsed = parse_to_ast(text, &CollectOptions::default(), &ParseOptions::default()).ok()?;
+    let json = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
+    let skipped_bytes = text.len() - json.len();
+    let parsed = parse_to_ast(json, &CollectOptions::default(), &ParseOptions::default()).ok()?;
     let root = parsed.value.as_ref()?.as_object()?;
 
     let line_index = LineIndex::new(text);
@@ -84,7 +91,8 @@ pub fn parse_dependency_entries(text: &str) -> Option<Vec<DependencyEntry>> {
             Some(DependencyEntry {
                 name: prop.name.as_str().to_owned(),
                 spec: spec.value.to_string(),
-                hint_position: line_index.position(hint_offset(text, spec.end()))?,
+                hint_position: line_index
+                    .position(skipped_bytes + hint_offset(json, spec.end()))?,
             })
         })
         .collect();
