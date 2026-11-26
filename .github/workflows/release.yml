@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches every manifest version
+        run: scripts/check-version.sh "$GITHUB_REF_NAME"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: check-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            asset: package-json-bundle-size-lsp-aarch64-apple-darwin.tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            asset: package-json-bundle-size-lsp-x86_64-apple-darwin.tar.gz
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            asset: package-json-bundle-size-lsp-x86_64-unknown-linux-gnu.tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            asset: package-json-bundle-size-lsp-aarch64-unknown-linux-gnu.tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            asset: package-json-bundle-size-lsp-x86_64-pc-windows-msvc.zip
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Zig
+        if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        run: cargo install cargo-zigbuild --version 0.24.1 --locked
+      - name: Build against glibc 2.17
+        if: runner.os == 'Linux'
+        run: cargo zigbuild --release --locked --package package-json-bundle-size-lsp --target ${{ matrix.target }}.2.17
+      - name: Build
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked --package package-json-bundle-size-lsp --target ${{ matrix.target }}
+      - name: Package
+        if: runner.os != 'Windows'
+        run: tar -czf ${{ matrix.asset }} -C target/${{ matrix.target }}/release package-json-bundle-size-lsp
+      - name: Package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/package-json-bundle-size-lsp.exe -DestinationPath ${{ matrix.asset }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v3
+        with:
+          fail_on_unmatched_files: true
+          files: |
+            dist/package-json-bundle-size-lsp-aarch64-apple-darwin.tar.gz
+            dist/package-json-bundle-size-lsp-x86_64-apple-darwin.tar.gz
+            dist/package-json-bundle-size-lsp-x86_64-unknown-linux-gnu.tar.gz
+            dist/package-json-bundle-size-lsp-aarch64-unknown-linux-gnu.tar.gz
+            dist/package-json-bundle-size-lsp-x86_64-pc-windows-msvc.zip
