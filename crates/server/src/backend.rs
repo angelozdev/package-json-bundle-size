@@ -1,38 +1,108 @@
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
-use bundle_size_core::format_size;
+use bundle_size_core::{LockedVersions, format_size};
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::ls_types::{
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, InitializeParams, InitializeResult, InlayHint, InlayHintParams,
-    OneOf, Position, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions,
+    MessageType, OneOf, Position, ServerCapabilities, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, Uri,
 };
 use tower_lsp_server::{Client, LanguageServer};
 
 use crate::Config;
 use crate::bundlephobia::Bundlephobia;
-use crate::documents::{Documents, is_package_json};
+use crate::documents::{Documents, Refresh, is_package_json};
 use crate::sizes::Sizes;
 
 /// The language server: tracks the open `package.json` documents and serves
 /// their size hints.
 pub(crate) struct Backend {
+    client: Client,
     documents: Documents,
     sizes: Arc<Sizes>,
+    workspace_roots: OnceLock<Arc<[PathBuf]>>,
 }
 
 impl Backend {
     pub(crate) fn new(client: Client, config: &Config) -> Backend {
         Backend {
             documents: Documents::default(),
-            sizes: Arc::new(Sizes::new(client, Bundlephobia::new(&config.api_url))),
+            sizes: Arc::new(Sizes::new(
+                client.clone(),
+                Bundlephobia::new(&config.api_url),
+            )),
+            client,
+            workspace_roots: OnceLock::new(),
         }
     }
+
+    /// Recomputes the queries of a document once its lockfile has been read,
+    /// then starts the fetches they need.
+    async fn update_queries(&self, refresh: Refresh) {
+        let locked = self.locked_versions(refresh.uri()).await;
+        let queries = self.documents.finish_refresh(&refresh, locked.as_ref());
+        self.sizes.request(queries);
+    }
+
+    /// The versions pinned by the lockfile of the package.json at `uri`. A
+    /// lockfile that cannot be used is logged, and the package.json is then
+    /// measured by its ranges, as if it had none. The lockfile is read on the
+    /// blocking pool, not on the async task.
+    async fn locked_versions(&self, uri: &Uri) -> Option<LockedVersions> {
+        let package_json = local_path(uri)?;
+        let roots = self.workspace_roots.get().cloned().unwrap_or_default();
+        let loaded =
+            tokio::task::spawn_blocking(move || LockedVersions::load(&package_json, &roots)).await;
+        let failure = match loaded {
+            Ok(Ok(locked)) => return locked,
+            Ok(Err(err)) => err.to_string(),
+            Err(err) => format!("lookup failed: {err}"),
+        };
+        self.client
+            .log_message(
+                MessageType::LOG,
+                format!("lockfile {failure}; using version ranges"),
+            )
+            .await;
+        None
+    }
+}
+
+/// The directories the client says the project lives in: its workspace
+/// folders, or its root URI when it sends no usable folder. Empty when the
+/// client says neither.
+fn workspace_roots(params: &InitializeParams) -> Vec<PathBuf> {
+    let folders = params
+        .workspace_folders
+        .iter()
+        .flatten()
+        .map(|folder| &folder.uri);
+    let roots: Vec<PathBuf> = folders.filter_map(local_path).collect();
+    if roots.is_empty() {
+        root_uri(params).and_then(local_path).into_iter().collect()
+    } else {
+        roots
+    }
+}
+
+#[allow(
+    deprecated,
+    reason = "clients that predate workspace folders send only rootUri"
+)]
+fn root_uri(params: &InitializeParams) -> Option<&Uri> {
+    params.root_uri.as_ref()
+}
+
+fn local_path(uri: &Uri) -> Option<PathBuf> {
+    uri.to_file_path().map(Cow::into_owned)
 }
 
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let _ = self.workspace_roots.set(workspace_roots(&params).into());
         let refresh_supported = params
             .capabilities
             .workspace
@@ -68,8 +138,8 @@ impl LanguageServer for Backend {
         if !is_package_json(&document.uri) {
             return;
         }
-        let queries = self.documents.open(document.uri, document.text);
-        self.sizes.request(queries);
+        let refresh = self.documents.open(document.uri, document.text);
+        self.update_queries(refresh).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -80,8 +150,9 @@ impl LanguageServer for Backend {
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
-        let queries = self.documents.save(&params.text_document.uri);
-        self.sizes.request(queries);
+        if let Some(refresh) = self.documents.start_refresh(&params.text_document.uri) {
+            self.update_queries(refresh).await;
+        }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {

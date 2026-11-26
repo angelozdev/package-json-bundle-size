@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bundle_size_core::{
-    DependencyEntry, PackageQuery, dependency_entries, package_query, parse_dependency_entries,
+    DependencyEntry, LockedVersions, PackageQuery, dependency_entries, package_query,
+    parse_dependency_entries,
 };
 use tower_lsp_server::ls_types::Uri;
 
@@ -19,6 +21,23 @@ pub(crate) fn is_package_json(uri: &Uri) -> bool {
 #[derive(Default)]
 pub(crate) struct Documents {
     open: Mutex<HashMap<Uri, Document>>,
+    refreshes_started: AtomicU64,
+}
+
+/// The start of a recomputation of a document's queries: the text to read them
+/// from, taken when the open or save arrived, and a ticket that tells whether
+/// a later open or save has superseded it. Finish it with
+/// [`Documents::finish_refresh`] once the locked versions are known.
+pub(crate) struct Refresh {
+    uri: Uri,
+    text: String,
+    ticket: u64,
+}
+
+impl Refresh {
+    pub(crate) fn uri(&self) -> &Uri {
+        &self.uri
+    }
 }
 
 struct Document {
@@ -28,28 +47,24 @@ struct Document {
     /// text at the last open or save whose text was valid JSON. A pair edited
     /// since has no query, and so no hint, until the document is saved.
     queries: HashMap<String, HashMap<String, PackageQuery>>,
+    /// The ticket of the latest [`Refresh`] started for this document.
+    latest_refresh: u64,
 }
 
 impl Document {
-    fn new(text: String) -> Document {
-        let mut document = Document {
-            text,
-            queries: HashMap::new(),
-        };
-        document.refresh_queries();
-        document
-    }
-
-    /// Recomputes the queries from the current text. Text that is not valid
-    /// JSON (an autosave mid-keystroke) keeps the previous queries, so hints
-    /// come back with the next valid edit instead of the next save.
-    fn refresh_queries(&mut self) {
-        let Some(entries) = parse_dependency_entries(&self.text) else {
+    /// Recomputes the queries from `text`, measuring the locked version of each
+    /// dependency when `locked` has one and the minimum of its range otherwise.
+    /// Text that is not valid JSON (an autosave mid-keystroke) keeps the
+    /// previous queries, so hints come back with the next valid edit instead
+    /// of the next save.
+    fn refresh_queries(&mut self, text: &str, locked: Option<&LockedVersions>) {
+        let Some(entries) = parse_dependency_entries(text) else {
             return;
         };
         let mut queries: HashMap<String, HashMap<String, PackageQuery>> = HashMap::new();
         for DependencyEntry { name, spec, .. } in entries {
-            if let Some(query) = package_query(&name, &spec, None) {
+            let locked_version = locked.and_then(|locked| locked.version_of(&name, &spec));
+            if let Some(query) = package_query(&name, &spec, locked_version.as_deref()) {
                 queries.entry(name).or_default().insert(spec, query);
             }
         }
@@ -72,12 +87,17 @@ impl Document {
 }
 
 impl Documents {
-    /// Stores the document and returns the queries its dependencies need.
-    pub(crate) fn open(&self, uri: Uri, text: String) -> Vec<PackageQuery> {
-        let document = Document::new(text);
-        let needed = document.needed();
-        lock(&self.open).insert(uri, document);
-        needed
+    /// Stores the document, with no queries until its refresh finishes.
+    pub(crate) fn open(&self, uri: Uri, text: String) -> Refresh {
+        let mut open = lock(&self.open);
+        let ticket = self.next_ticket();
+        let document = Document {
+            text: text.clone(),
+            queries: HashMap::new(),
+            latest_refresh: ticket,
+        };
+        open.insert(uri.clone(), document);
+        Refresh { uri, text, ticket }
     }
 
     /// Replaces the text of an open document. Its queries stay as they were
@@ -88,16 +108,42 @@ impl Documents {
         }
     }
 
-    /// Recomputes the queries of an open document from its current text and
-    /// returns them; see [`Document::refresh_queries`] for text that does not
-    /// parse. Empty if the document is not open.
-    pub(crate) fn save(&self, uri: &Uri) -> Vec<PackageQuery> {
+    /// Starts recomputing the queries of an open document from its current
+    /// text. `None` if the document is not open.
+    pub(crate) fn start_refresh(&self, uri: &Uri) -> Option<Refresh> {
         let mut open = lock(&self.open);
-        let Some(document) = open.get_mut(uri) else {
+        let document = open.get_mut(uri)?;
+        let ticket = self.next_ticket();
+        document.latest_refresh = ticket;
+        Some(Refresh {
+            uri: uri.clone(),
+            text: document.text.clone(),
+            ticket,
+        })
+    }
+
+    /// Recomputes the queries from the refresh's text and returns the ones the
+    /// document needs; see [`Document::refresh_queries`] for text that does not
+    /// parse. Empty if the document was closed, or a later refresh has been
+    /// started since, which will return the queries instead.
+    pub(crate) fn finish_refresh(
+        &self,
+        refresh: &Refresh,
+        locked: Option<&LockedVersions>,
+    ) -> Vec<PackageQuery> {
+        let mut open = lock(&self.open);
+        let Some(document) = open.get_mut(&refresh.uri) else {
             return Vec::new();
         };
-        document.refresh_queries();
+        if document.latest_refresh != refresh.ticket {
+            return Vec::new();
+        }
+        document.refresh_queries(&refresh.text, locked);
         document.needed()
+    }
+
+    fn next_ticket(&self) -> u64 {
+        self.refreshes_started.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Forgets the document.
@@ -119,5 +165,99 @@ impl Documents {
                 Some((entry, query))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT_ASKING_A_1: &str = r#"{"dependencies": {"a": "1.0.0"}}"#;
+    const TEXT_ASKING_A_2: &str = r#"{"dependencies": {"a": "2.0.0"}}"#;
+
+    fn package_json() -> Uri {
+        Uri::from_file_path("/project/package.json").unwrap()
+    }
+
+    fn query_for_a(version: &str) -> PackageQuery {
+        PackageQuery {
+            name: "a".into(),
+            version: Some(version.into()),
+        }
+    }
+
+    fn queries_of(documents: &Documents, uri: &Uri) -> Vec<PackageQuery> {
+        documents
+            .entries(uri)
+            .into_iter()
+            .map(|(_, query)| query)
+            .collect()
+    }
+
+    #[test]
+    fn refresh_superseded_by_a_later_one_changes_nothing_when_it_finishes_first() {
+        let documents = Documents::default();
+        let uri = package_json();
+        let first = documents.open(uri.clone(), TEXT_ASKING_A_1.into());
+        documents.change(&uri, TEXT_ASKING_A_2.into());
+        let second = documents.start_refresh(&uri).unwrap();
+
+        assert_eq!(documents.finish_refresh(&first, None), vec![]);
+        assert_eq!(
+            documents.finish_refresh(&second, None),
+            vec![query_for_a("2.0.0")]
+        );
+        assert_eq!(queries_of(&documents, &uri), vec![query_for_a("2.0.0")]);
+    }
+
+    #[test]
+    fn refresh_superseded_by_a_later_one_changes_nothing_when_it_finishes_last() {
+        let documents = Documents::default();
+        let uri = package_json();
+        let first = documents.open(uri.clone(), TEXT_ASKING_A_1.into());
+        documents.change(&uri, TEXT_ASKING_A_2.into());
+        let second = documents.start_refresh(&uri).unwrap();
+
+        assert_eq!(
+            documents.finish_refresh(&second, None),
+            vec![query_for_a("2.0.0")]
+        );
+        assert_eq!(documents.finish_refresh(&first, None), vec![]);
+        assert_eq!(queries_of(&documents, &uri), vec![query_for_a("2.0.0")]);
+    }
+
+    #[test]
+    fn refresh_of_a_closed_document_returns_nothing() {
+        let documents = Documents::default();
+        let uri = package_json();
+        let refresh = documents.open(uri.clone(), TEXT_ASKING_A_1.into());
+        documents.close(&uri);
+
+        assert_eq!(documents.finish_refresh(&refresh, None), vec![]);
+        assert_eq!(queries_of(&documents, &uri), vec![]);
+    }
+
+    #[test]
+    fn refresh_of_a_reopened_document_is_not_confused_with_the_one_before_its_close() {
+        let documents = Documents::default();
+        let uri = package_json();
+        let before_close = documents.open(uri.clone(), TEXT_ASKING_A_1.into());
+        documents.close(&uri);
+        let after_reopen = documents.open(uri.clone(), TEXT_ASKING_A_2.into());
+
+        assert_eq!(documents.finish_refresh(&before_close, None), vec![]);
+        assert_eq!(
+            documents.finish_refresh(&after_reopen, None),
+            vec![query_for_a("2.0.0")]
+        );
+    }
+
+    #[test]
+    fn starting_a_refresh_of_a_document_that_is_not_open_yields_nothing() {
+        assert!(
+            Documents::default()
+                .start_refresh(&package_json())
+                .is_none()
+        );
     }
 }

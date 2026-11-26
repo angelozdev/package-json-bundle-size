@@ -55,6 +55,35 @@ impl Hint {
     }
 }
 
+/// How the client tells the server where the project is.
+#[derive(Clone, Copy)]
+pub(crate) enum ClientRoots<'a> {
+    /// `workspaceFolders` with one folder; `rootUri` is null.
+    WorkspaceFolder(&'a Path),
+    /// `rootUri` only; `workspaceFolders` is null.
+    RootUri(&'a Path),
+    /// Neither `rootUri` nor `workspaceFolders`.
+    Nothing,
+}
+
+impl ClientRoots<'_> {
+    fn root_uri(self) -> Value {
+        match self {
+            ClientRoots::RootUri(root) => json!(file_uri(root)),
+            ClientRoots::WorkspaceFolder(_) | ClientRoots::Nothing => Value::Null,
+        }
+    }
+
+    fn workspace_folders(self) -> Value {
+        match self {
+            ClientRoots::WorkspaceFolder(root) => {
+                json!([{ "uri": file_uri(root), "name": "test" }])
+            }
+            ClientRoots::RootUri(_) | ClientRoots::Nothing => Value::Null,
+        }
+    }
+}
+
 /// A throwaway project directory, deleted on drop.
 pub(crate) struct TestProject {
     dir: TempDir,
@@ -174,6 +203,12 @@ impl TestServer {
     /// with `workspace_root` as the only workspace folder, advertising support
     /// for inlay hint refresh.
     pub(crate) async fn start(api_url: &str, workspace_root: &Path) -> TestServer {
+        TestServer::start_with_roots(api_url, ClientRoots::WorkspaceFolder(workspace_root)).await
+    }
+
+    /// Like [`TestServer::start`], with the project root announced the way
+    /// `roots` says.
+    pub(crate) async fn start_with_roots(api_url: &str, roots: ClientRoots<'_>) -> TestServer {
         let mut child = Command::new(env!("CARGO_BIN_EXE_package-json-bundle-size-lsp"))
             .args(["--api-url", api_url])
             .stdin(Stdio::piped())
@@ -203,8 +238,8 @@ impl TestServer {
                 "initialize",
                 json!({
                     "processId": std::process::id(),
-                    "rootUri": null,
-                    "workspaceFolders": [{ "uri": file_uri(workspace_root), "name": "test" }],
+                    "rootUri": roots.root_uri(),
+                    "workspaceFolders": roots.workspace_folders(),
                     "capabilities": { "workspace": { "inlayHint": { "refreshSupport": true } } },
                 }),
             )
