@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use package_json_bundle_size_lsp::limiter::RateLimiter;
 use serde_json::json;
+#[cfg(unix)]
+use support::create_pipe_that_blocks_readers;
 use support::{FakeApi, Hint, TestProject, TestServer};
 use tempfile::TempDir;
 use tokio::time::Instant;
@@ -322,6 +324,24 @@ async fn exits_promptly_with_requests_in_flight() {
     let mut server = TestServer::start(&api.uri(), project.root()).await;
     server.open(&pkg).await;
     wait_until_requested(&api, 1).await;
+
+    let shutdown_started = Instant::now();
+    server.shutdown().await;
+
+    assert!(shutdown_started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exits_promptly_with_a_blocking_task_that_never_returns() {
+    let api = FakeApi::empty().await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", &package_json_with(r#"    "a": "1.0.0""#));
+    let cache = TempDir::new().unwrap();
+    create_pipe_that_blocks_readers(&cache.path().join("sizes-v1").join("a@1.0.0.json"));
+    let mut server = TestServer::start_with_cache(&api.uri(), project.root(), cache.path()).await;
+    server.open(&pkg).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let shutdown_started = Instant::now();
     server.shutdown().await;

@@ -131,6 +131,20 @@ impl TestProject {
     }
 }
 
+/// Creates a named pipe at `path` that nothing ever writes to, so that opening
+/// it for reading blocks the reading thread for good, like a file on a hung
+/// network mount. Missing parent directories are created.
+#[cfg(unix)]
+pub(crate) fn create_pipe_that_blocks_readers(path: &Path) {
+    std::fs::create_dir_all(path.parent().expect("pipe has a parent dir"))
+        .expect("create parent dirs");
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo exited with {status}");
+}
+
 /// A fake bundlephobia: an HTTP server on 127.0.0.1 that records requests.
 pub(crate) struct FakeApi {
     pub(crate) server: MockServer,
