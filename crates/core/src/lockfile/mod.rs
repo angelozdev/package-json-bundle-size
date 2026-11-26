@@ -2,10 +2,11 @@
 
 mod npm;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// What a lockfile format must answer once its file has been read.
 trait VersionSource: fmt::Debug + Send + Sync {
@@ -98,13 +99,15 @@ impl LockedVersions {
             return Ok(None);
         };
         let boundary = search_boundary(package_dir, workspace_roots);
+        let mut climbed: Vec<&OsStr> = Vec::new();
         for dir in package_dir.ancestors() {
-            if let Some(locked) = load_from_directory(dir, package_dir)? {
+            if let Some(locked) = load_from_directory(dir, &importer(&climbed))? {
                 return Ok(Some(locked));
             }
             if dir == boundary {
                 break;
             }
+            climbed.extend(dir.file_name());
         }
         Ok(None)
     }
@@ -133,17 +136,17 @@ fn search_boundary<'a>(package_dir: &'a Path, workspace_roots: &'a [PathBuf]) ->
 }
 
 /// The first lockfile of `FORMATS` that exists in `dir`, parsed for the
-/// package.json in `package_dir`.
+/// package.json in the directory `importer` below it.
 fn load_from_directory(
     dir: &Path,
-    package_dir: &Path,
+    importer: &str,
 ) -> Result<Option<LockedVersions>, LockfileError> {
     for format in FORMATS {
         let path = dir.join(format.file_name);
         let Some(contents) = read_if_exists(&path)? else {
             continue;
         };
-        let source = (format.parse)(&contents, &importer(package_dir, dir))
+        let source = (format.parse)(&contents, importer)
             .map_err(|message| LockfileError { path, message })?;
         return Ok(Some(LockedVersions { source }));
     }
@@ -161,18 +164,14 @@ fn read_if_exists(path: &Path) -> Result<Option<String>, LockfileError> {
     }
 }
 
-/// `package_dir` relative to `lockfile_dir`, with `/` between the components:
-/// `""` when they are the same directory.
-fn importer(package_dir: &Path, lockfile_dir: &Path) -> String {
-    let Ok(relative) = package_dir.strip_prefix(lockfile_dir) else {
-        return String::new();
-    };
-    relative
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.to_string_lossy()),
-            _ => None,
-        })
+/// The importer path for the directories climbed from the package.json's
+/// directory so far, innermost first: `/` between the names, empty before the
+/// first step.
+fn importer(climbed: &[&OsStr]) -> String {
+    climbed
+        .iter()
+        .rev()
+        .map(|name| name.to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
 }
