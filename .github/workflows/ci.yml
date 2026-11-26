@@ -51,3 +51,35 @@ jobs:
         run: cargo test --locked
       - name: Build
         run: cargo build --release --locked --target wasm32-wasip2
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89
+      - name: Check on the minimum supported Rust version
+        run: cargo check --workspace --all-targets --locked
+
+  docs:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build documentation
+        run: cargo doc --workspace --no-deps --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the workspace
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: stable
+      - name: Check the extension
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: extension/Cargo.toml
+          rust-version: stable
