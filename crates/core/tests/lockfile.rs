@@ -6,6 +6,7 @@
     reason = "test code: a failed assumption should abort the test"
 )]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -292,4 +293,220 @@ fn package_lock_with_a_malformed_packages_section_is_an_error() {
         .unwrap_err();
         assert_eq!(error.path, lockfile, "{packages}");
     }
+}
+
+fn pnpm_lockfile(importer_sections: &str) -> String {
+    format!("lockfileVersion: '9.0'\n\nimporters:\n  .:\n{importer_sections}")
+}
+
+fn pnpm_version(lockfile: &str, name: &str) -> Option<String> {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pnpm-lock.yaml", lockfile);
+    load_in(&dir, "package.json").unwrap().version_of(name, "*")
+}
+
+#[test]
+fn pnpm_versions_per_importer() {
+    let root = LockedVersions::load(&fixture("pnpm/package.json"), &[fixture("pnpm")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        root.version_of("lodash", "^4.17.21").as_deref(),
+        Some("4.18.1")
+    );
+    let foo = LockedVersions::load(
+        &fixture("pnpm/packages/foo/package.json"),
+        &[fixture("pnpm")],
+    )
+    .unwrap()
+    .unwrap();
+    for (name, spec, version) in [
+        ("lodash", "^3.10.1", "3.10.1"),
+        ("react-dom", "18.2.0", "18.2.0"),
+        ("left-pad", "npm:is-odd@^3.0.0", "3.0.1"),
+        ("@types/node", "^20.0.0", "20.19.43"),
+        ("typescript", "~5.4.0", "5.4.5"),
+        ("is-even", "^1.0.0", "1.0.0"),
+    ] {
+        assert_eq!(
+            foo.version_of(name, spec).as_deref(),
+            Some(version),
+            "{name}"
+        );
+    }
+    let bar = LockedVersions::load(
+        &fixture("pnpm/packages/bar/package.json"),
+        &[fixture("pnpm")],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bar.version_of("foo", "workspace:*"), None);
+    assert_eq!(
+        bar.version_of("is-number", "^6.0.0").as_deref(),
+        Some("6.0.0")
+    );
+}
+
+#[test]
+fn pnpm_importer_without_the_dependency_resolves_nothing() {
+    let root = LockedVersions::load(&fixture("pnpm/package.json"), &[fixture("pnpm")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.version_of("react", "18.2.0"), None);
+    let unlisted = tempfile::tempdir().unwrap();
+    write(
+        unlisted.path(),
+        "pnpm-lock.yaml",
+        &pnpm_lockfile(
+            "    dependencies:\n      lodash:\n        specifier: ^4.0.0\n        version: 4.18.1\n",
+        ),
+    );
+    let locked = load_in(&unlisted, "packages/unlisted/package.json").unwrap();
+    assert_eq!(locked.version_of("lodash", "^4.0.0"), None);
+}
+
+#[test]
+fn pnpm_looks_in_dependencies_then_dev_then_optional() {
+    let lockfile = pnpm_lockfile(
+        "    optionalDependencies:\n      a:\n        specifier: '*'\n        version: 3.0.0\n      b:\n        specifier: '*'\n        version: 3.0.0\n      c:\n        specifier: '*'\n        version: 3.0.0\n    devDependencies:\n      a:\n        specifier: '*'\n        version: 2.0.0\n      b:\n        specifier: '*'\n        version: 2.0.0\n    dependencies:\n      a:\n        specifier: '*'\n        version: 1.0.0\n",
+    );
+    assert_eq!(pnpm_version(&lockfile, "a").as_deref(), Some("1.0.0"));
+    assert_eq!(pnpm_version(&lockfile, "b").as_deref(), Some("2.0.0"));
+    assert_eq!(pnpm_version(&lockfile, "c").as_deref(), Some("3.0.0"));
+    assert_eq!(pnpm_version(&lockfile, "d"), None);
+}
+
+#[test]
+fn pnpm_version_drops_the_peer_suffix_and_the_alias_target() {
+    let version = |locked: &str| {
+        pnpm_version(
+            &pnpm_lockfile(&format!(
+                "    dependencies:\n      dep:\n        specifier: '*'\n        version: '{locked}'\n"
+            )),
+            "dep",
+        )
+    };
+    assert_eq!(version("18.2.0(react@18.2.0)").as_deref(), Some("18.2.0"));
+    assert_eq!(version("is-odd@3.0.1").as_deref(), Some("3.0.1"));
+    assert_eq!(version("@scope/real@1.2.3").as_deref(), Some("1.2.3"));
+    assert_eq!(
+        version("@scope/real@1.2.3(react@18.2.0)(@types/react@18.0.0)").as_deref(),
+        Some("1.2.3")
+    );
+    assert_eq!(version("1.0.0-beta.1").as_deref(), Some("1.0.0-beta.1"));
+}
+
+#[test]
+fn pnpm_link_and_file_versions_resolve_to_nothing() {
+    for locked in [
+        "link:../foo",
+        "file:../foo.tgz",
+        "link:../foo(react@18.2.0)",
+    ] {
+        let lockfile = pnpm_lockfile(&format!(
+            "    dependencies:\n      dep:\n        specifier: '*'\n        version: {locked}\n"
+        ));
+        assert_eq!(pnpm_version(&lockfile, "dep"), None, "{locked}");
+    }
+}
+
+#[test]
+fn pnpm_link_in_dependencies_hides_the_same_name_further_down() {
+    let lockfile = pnpm_lockfile(
+        "    dependencies:\n      dep:\n        specifier: workspace:*\n        version: link:../dep\n    devDependencies:\n      dep:\n        specifier: '*'\n        version: 1.0.0\n",
+    );
+    assert_eq!(pnpm_version(&lockfile, "dep"), None);
+}
+
+#[test]
+fn pnpm_single_project_lockfile_without_importers_serves_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "pnpm-lock.yaml",
+        "lockfileVersion: '6.0'\n\ndependencies:\n  lodash:\n    specifier: ^4.17.21\n    version: 4.17.21\n\ndevDependencies:\n  typescript:\n    specifier: ~5.4.0\n    version: 5.4.5\n\npackages:\n\n  /lodash@4.17.21:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
+    );
+    let root = load_in(&dir, "package.json").unwrap();
+    assert_eq!(root.version_of("lodash", "*").as_deref(), Some("4.17.21"));
+    assert_eq!(root.version_of("typescript", "*").as_deref(), Some("5.4.5"));
+    let nested = load_in(&dir, "packages/foo/package.json").unwrap();
+    assert_eq!(nested.version_of("lodash", "*"), None);
+}
+
+#[test]
+fn pnpm_lockfile_without_dependency_sections_resolves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    let locked = load_in(&dir, "package.json").unwrap();
+    assert_eq!(locked.version_of("lodash", "*"), None);
+}
+
+#[test]
+fn corrupt_pnpm_lockfile_is_an_error_naming_the_file() {
+    for contents in ["importers: [", "importers:\n  .:\n    dependencies: 3\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile = write(dir.path(), "pnpm-lock.yaml", contents);
+        let error = LockedVersions::load(
+            &dir.path().join("package.json"),
+            &[dir.path().to_path_buf()],
+        )
+        .unwrap_err();
+        assert_eq!(error.path, lockfile, "{contents}");
+        assert!(!error.message.is_empty(), "{contents}");
+        assert!(!error.message.contains('\n'), "{}", error.message);
+    }
+}
+
+#[test]
+fn package_lock_wins_over_pnpm_lock_in_the_same_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        &npm_lockfile(&[("node_modules/lodash", "1.0.0")]),
+    );
+    write(
+        dir.path(),
+        "pnpm-lock.yaml",
+        &pnpm_lockfile(
+            "    dependencies:\n      lodash:\n        specifier: '*'\n        version: 2.0.0\n",
+        ),
+    );
+    let locked = load_in(&dir, "package.json").unwrap();
+    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("1.0.0"));
+}
+
+#[test]
+fn pnpm_lock_in_a_nearer_directory_wins_over_package_lock_above() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        &npm_lockfile(&[("node_modules/lodash", "1.0.0")]),
+    );
+    write(
+        dir.path(),
+        "a/pnpm-lock.yaml",
+        &pnpm_lockfile(
+            "    dependencies:\n      lodash:\n        specifier: '*'\n        version: 2.0.0\n",
+        ),
+    );
+    let locked = load_in(&dir, "a/package.json").unwrap();
+    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("2.0.0"));
+}
+
+#[test]
+fn large_pnpm_lockfile_is_read() {
+    let importers = pnpm_lockfile(
+        "    dependencies:\n      target:\n        specifier: '*'\n        version: 1.2.3\n",
+    );
+    let mut lockfile = format!("{importers}\npackages:\n");
+    for index in 0..30_000 {
+        write!(
+            lockfile,
+            "\n  pkg-{index}@1.0.0:\n    resolution: {{integrity: sha512-x}}\n    engines: {{node: '>=14'}}\n"
+        )
+        .unwrap();
+    }
+    assert_eq!(pnpm_version(&lockfile, "target").as_deref(), Some("1.2.3"));
 }

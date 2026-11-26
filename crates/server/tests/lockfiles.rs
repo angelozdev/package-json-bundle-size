@@ -226,3 +226,23 @@ async fn corrupt_lockfile_logs_and_uses_ranges() {
     server.assert_logs_use_log_type();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn uses_version_from_pnpm_lock() {
+    let api = FakeApi::with_sizes(&[("lodash@4.18.1", 1000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", LODASH_DEPENDENCY);
+    project.write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: 4.18.1\n",
+    );
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+
+    assert_eq!(
+        server.wait_for_hints(&pkg, 1).await,
+        vec![hint(2, 24, "1 kB")]
+    );
+    assert_eq!(api.requested().await, vec!["lodash@4.18.1"]);
+    server.shutdown().await;
+}

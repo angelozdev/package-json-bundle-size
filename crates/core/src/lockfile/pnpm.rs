@@ -1,0 +1,122 @@
+//! `pnpm-lock.yaml`: each importer (a workspace package, `.` for the root)
+//! lists the exact version it resolved for every direct dependency.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+
+use super::{ParseError, VersionSource};
+
+const ROOT_IMPORTER: &str = ".";
+const LOCAL_PREFIXES: [&str; 2] = ["link:", "file:"];
+const MAX_EVENTS: usize = 20_000_000;
+const MAX_NODES: usize = 5_000_000;
+
+type Dependencies = HashMap<String, Resolution>;
+
+/// The part of a `pnpm-lock.yaml` this crate reads. A lockfile of a single
+/// project (lockfileVersion 6) has no `importers`: the dependency sections sit
+/// at the top level and belong to the root importer.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Document {
+    importers: Option<HashMap<String, Importer>>,
+    #[serde(default)]
+    dependencies: Dependencies,
+    #[serde(default)]
+    dev_dependencies: Dependencies,
+    #[serde(default)]
+    optional_dependencies: Dependencies,
+}
+
+impl Document {
+    fn into_importer(self, importer: &str) -> Importer {
+        match self.importers {
+            Some(mut importers) => importers.remove(importer).unwrap_or_default(),
+            None if importer == ROOT_IMPORTER => Importer {
+                dependencies: self.dependencies,
+                dev_dependencies: self.dev_dependencies,
+                optional_dependencies: self.optional_dependencies,
+            },
+            None => Importer::default(),
+        }
+    }
+}
+
+/// The direct dependencies one workspace package resolved, by section.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Importer {
+    #[serde(default)]
+    dependencies: Dependencies,
+    #[serde(default)]
+    dev_dependencies: Dependencies,
+    #[serde(default)]
+    optional_dependencies: Dependencies,
+}
+
+/// What an importer resolved a dependency to. The lockfile also records the
+/// `specifier` it resolved from, which is not needed here.
+#[derive(Debug, Deserialize)]
+struct Resolution {
+    version: Option<String>,
+}
+
+#[derive(Debug)]
+struct PnpmLockfile {
+    importer: Importer,
+}
+
+/// Parses a `pnpm-lock.yaml` for the package.json in `importer`. The parser's
+/// default budget (250 000 nodes) rejects the lockfiles of large monorepos,
+/// so it is raised to `MAX_NODES` and `MAX_EVENTS`.
+pub(super) fn parse(contents: &str, importer: &str) -> Result<Box<dyn VersionSource>, ParseError> {
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_events: MAX_EVENTS,
+            max_nodes: MAX_NODES,
+        },
+    };
+    let document: Document = serde_saphyr::from_str_with_options(contents, options)?;
+    let importer = match importer {
+        "" => ROOT_IMPORTER,
+        directory => directory,
+    };
+    Ok(Box::new(PnpmLockfile {
+        importer: document.into_importer(importer),
+    }))
+}
+
+impl VersionSource for PnpmLockfile {
+    fn version_of(&self, name: &str, _spec: &str) -> Option<String> {
+        let importer = &self.importer;
+        let resolution = [
+            &importer.dependencies,
+            &importer.dev_dependencies,
+            &importer.optional_dependencies,
+        ]
+        .into_iter()
+        .find_map(|dependencies| dependencies.get(name))?;
+        installed_version(resolution.version.as_deref()?)
+    }
+}
+
+/// The registry version in a `version` value of the lockfile: without the peer
+/// suffix (`18.2.0(react@18.2.0)`) and, for an alias, without the real package
+/// name (`is-odd@3.0.1`). `None` for a local `link:` or `file:` dependency.
+fn installed_version(locked: &str) -> Option<String> {
+    let without_peers = locked
+        .split_once('(')
+        .map_or(locked, |(version, _)| version);
+    if LOCAL_PREFIXES
+        .iter()
+        .any(|prefix| without_peers.starts_with(prefix))
+    {
+        return None;
+    }
+    let version = match without_peers.rsplit_once('@') {
+        Some((name, version)) if !name.is_empty() => version,
+        _ => without_peers,
+    };
+    (!version.is_empty()).then(|| version.to_owned())
+}

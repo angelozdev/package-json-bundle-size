@@ -1,6 +1,7 @@
 //! Finding the lockfile of a package.json and reading the versions it pins.
 
 mod npm;
+mod pnpm;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -25,12 +26,14 @@ type ParseLockfile =
 #[derive(Debug)]
 enum ParseError {
     Json(serde_json::Error),
+    Yaml(serde_saphyr::Error),
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ParseError::Json(err) => err.fmt(f),
+            ParseError::Json(err) => fmt::Display::fmt(err, f),
+            ParseError::Yaml(err) => fmt::Display::fmt(err.without_snippet(), f),
         }
     }
 }
@@ -39,6 +42,7 @@ impl std::error::Error for ParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ParseError::Json(err) => Some(err),
+            ParseError::Yaml(err) => Some(err),
         }
     }
 }
@@ -49,6 +53,12 @@ impl From<serde_json::Error> for ParseError {
     }
 }
 
+impl From<serde_saphyr::Error> for ParseError {
+    fn from(err: serde_saphyr::Error) -> Self {
+        ParseError::Yaml(err)
+    }
+}
+
 struct LockfileFormat {
     file_name: &'static str,
     parse: ParseLockfile,
@@ -56,10 +66,16 @@ struct LockfileFormat {
 
 /// The lockfile formats in priority order: in a directory with several
 /// lockfiles, the first one listed wins.
-const FORMATS: &[LockfileFormat] = &[LockfileFormat {
-    file_name: "package-lock.json",
-    parse: npm::parse,
-}];
+const FORMATS: &[LockfileFormat] = &[
+    LockfileFormat {
+        file_name: "package-lock.json",
+        parse: npm::parse,
+    },
+    LockfileFormat {
+        file_name: "pnpm-lock.yaml",
+        parse: pnpm::parse,
+    },
+];
 
 /// A lockfile that exists but cannot be used: unreadable or corrupt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +111,8 @@ impl LockedVersions {
     /// the supported lockfiles are tried in a fixed order and the first one
     /// that exists wins, so a lockfile above the workspace root is never used.
     ///
-    /// Only `package-lock.json` is supported so far.
+    /// `package-lock.json` and `pnpm-lock.yaml` are supported, in that order of
+    /// priority.
     ///
     /// # Errors
     ///
