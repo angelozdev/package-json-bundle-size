@@ -9,7 +9,7 @@ pub struct Position {
     pub character: u32,
 }
 
-/// One entry of a package.json `dependencies` object.
+/// One entry of a package.json dependency section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyEntry {
     pub name: String,
@@ -19,8 +19,17 @@ pub struct DependencyEntry {
     pub hint_position: Position,
 }
 
-/// Lists the string-valued entries of `dependencies`, in document order.
-/// Invalid JSON, or a document without a root object, yields nothing.
+/// The sections of package.json that list dependencies.
+const SECTIONS: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+];
+
+/// Lists the string-valued entries of the four dependency sections, in
+/// document order. Invalid JSON, or a document without a root object, yields
+/// nothing; so does a section that is not an object.
 pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
     let Ok(parsed) = parse_to_ast(text, &CollectOptions::default(), &ParseOptions::default())
     else {
@@ -29,17 +38,13 @@ pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
     let Some(root) = parsed.value.as_ref().and_then(ast::Value::as_object) else {
         return Vec::new();
     };
-    let Some(dependencies) = root
-        .get("dependencies")
-        .and_then(|prop| prop.value.as_object())
-    else {
-        return Vec::new();
-    };
 
     let line_index = LineIndex::new(text);
-    dependencies
-        .properties
+    root.properties
         .iter()
+        .filter(|section| SECTIONS.contains(&section.name.as_str()))
+        .filter_map(|section| section.value.as_object())
+        .flat_map(|section| &section.properties)
         .filter_map(|prop| {
             let spec = prop.value.as_string_lit()?;
             Some(DependencyEntry {

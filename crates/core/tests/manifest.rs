@@ -65,3 +65,64 @@ fn crlf_line_endings_count_lines_correctly() {
         }
     );
 }
+
+#[test]
+fn entries_from_all_four_sections_in_document_order() {
+    let text = r#"{"dependencies":{"a":"1.0.0"},"devDependencies":{"b":"1.0.0"},
+                   "peerDependencies":{"c":"1.0.0"},"optionalDependencies":{"d":"1.0.0"}}"#;
+    let names: Vec<_> = dependency_entries(text)
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["a", "b", "c", "d"]);
+}
+
+#[test]
+fn hint_goes_after_trailing_comma() {
+    let text = "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": \"2.0.0\"\n  }\n}";
+    let pos: Vec<_> = dependency_entries(text)
+        .into_iter()
+        .map(|e| e.hint_position)
+        .collect();
+    assert_eq!(
+        pos,
+        [
+            Position {
+                line: 2,
+                character: 17
+            },
+            Position {
+                line: 3,
+                character: 16
+            }
+        ]
+    );
+}
+
+#[test]
+fn columns_are_utf16_units() {
+    // 😀 = 4 bytes y 2 unidades UTF-16: en bytes daría 49, en chars 46, en UTF-16 47
+    let text = r#"{"description":"😀","dependencies":{"a":"1.0.0"}}"#;
+    assert_eq!(
+        dependency_entries(text)[0].hint_position,
+        Position {
+            line: 0,
+            character: 47
+        }
+    );
+}
+
+#[test]
+fn non_string_values_and_non_object_sections_are_ignored() {
+    assert!(dependency_entries(r#"{"dependencies":{"a":1},"devDependencies":["b"]}"#).is_empty());
+}
+
+#[test]
+fn sections_are_listed_as_they_appear_in_the_document() {
+    let text = r#"{"optionalDependencies":{"d":"1.0.0"},"name":"x","dependencies":{"a":"1.0.0"}}"#;
+    let names: Vec<_> = dependency_entries(text)
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["d", "a"]);
+}
