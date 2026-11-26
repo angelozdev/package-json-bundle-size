@@ -157,6 +157,33 @@ async fn invalid_json_while_typing_hides_hints_until_fixed() {
 }
 
 #[tokio::test]
+async fn saving_invalid_json_keeps_previous_hints() {
+    let api = FakeApi::with_sizes(&[("a@1.0.0", 1000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", ONE_DEPENDENCY);
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    server.wait_for_hints(&pkg, 1).await;
+
+    // An autosave can land while the text is mid-keystroke and not valid JSON.
+    server
+        .change(
+            &pkg,
+            "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\",\n    \"b\": ",
+        )
+        .await;
+    server.save(&pkg).await;
+    server.change(&pkg, ONE_DEPENDENCY).await;
+
+    assert_eq!(
+        server.wait_for_hints(&pkg, 1).await,
+        vec![hint(2, 16, "1 kB")]
+    );
+    assert_eq!(api.requested().await, vec!["a@1.0.0"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn edited_spec_hides_hint_until_saved() {
     let api = FakeApi::with_sizes(&[("a@1.0.0", 1000), ("a@2.0.0", 2000)]).await;
     let project = TestProject::new();

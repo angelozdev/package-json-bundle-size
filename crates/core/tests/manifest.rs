@@ -1,4 +1,4 @@
-use bundle_size_core::{DependencyEntry, Position, dependency_entries};
+use bundle_size_core::{DependencyEntry, Position, dependency_entries, parse_dependency_entries};
 
 #[test]
 fn entry_hint_goes_right_after_the_value() {
@@ -125,4 +125,29 @@ fn sections_are_listed_as_they_appear_in_the_document() {
         .map(|e| e.name)
         .collect();
     assert_eq!(names, ["d", "a"]);
+}
+
+#[test]
+fn parse_dependency_entries_is_none_when_the_text_does_not_parse() {
+    assert_eq!(
+        parse_dependency_entries("{ \"dependencies\": { \"a\": "),
+        None
+    );
+    assert_eq!(parse_dependency_entries(""), None);
+    // Valid JSON, but no root object.
+    assert_eq!(parse_dependency_entries("[]"), None);
+}
+
+#[test]
+fn parse_dependency_entries_is_some_empty_for_valid_json_without_dependencies() {
+    assert_eq!(parse_dependency_entries("{}"), Some(vec![]));
+}
+
+#[test]
+fn parse_dependency_entries_lists_the_same_entries_as_dependency_entries() {
+    let text = "{\n  \"dependencies\": {\n    \"a\": \"1.0.0\"\n  }\n}\n";
+    assert_eq!(
+        parse_dependency_entries(text),
+        Some(dependency_entries(text))
+    );
 }

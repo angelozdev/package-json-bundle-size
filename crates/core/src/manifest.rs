@@ -1,4 +1,4 @@
-use jsonc_parser::{CollectOptions, ParseOptions, ast, common::Ranged, parse_to_ast};
+use jsonc_parser::{CollectOptions, ParseOptions, common::Ranged, parse_to_ast};
 
 use crate::line_index::LineIndex;
 
@@ -31,16 +31,19 @@ const SECTIONS: [&str; 4] = [
 /// document order. Invalid JSON, or a document without a root object, yields
 /// nothing; so does a section that is not an object.
 pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
-    let Ok(parsed) = parse_to_ast(text, &CollectOptions::default(), &ParseOptions::default())
-    else {
-        return Vec::new();
-    };
-    let Some(root) = parsed.value.as_ref().and_then(ast::Value::as_object) else {
-        return Vec::new();
-    };
+    parse_dependency_entries(text).unwrap_or_default()
+}
+
+/// Like [`dependency_entries`], but tells text that does not parse apart from
+/// a manifest with no dependencies: `None` when the text is not valid JSON or
+/// has no root object, `Some(vec![])` when it is valid and lists nothing.
+pub fn parse_dependency_entries(text: &str) -> Option<Vec<DependencyEntry>> {
+    let parsed = parse_to_ast(text, &CollectOptions::default(), &ParseOptions::default()).ok()?;
+    let root = parsed.value.as_ref()?.as_object()?;
 
     let line_index = LineIndex::new(text);
-    root.properties
+    let entries = root
+        .properties
         .iter()
         .filter(|section| SECTIONS.contains(&section.name.as_str()))
         .filter_map(|section| section.value.as_object())
@@ -53,7 +56,8 @@ pub fn dependency_entries(text: &str) -> Vec<DependencyEntry> {
                 hint_position: line_index.position(hint_offset(text, spec.end())),
             })
         })
-        .collect()
+        .collect();
+    Some(entries)
 }
 
 /// Byte offset for the hint: the end of the value, or just past the comma

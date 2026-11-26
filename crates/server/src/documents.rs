@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use bundle_size_core::{DependencyEntry, PackageQuery, dependency_entries, package_query};
+use bundle_size_core::{
+    DependencyEntry, PackageQuery, dependency_entries, package_query, parse_dependency_entries,
+};
 use tower_lsp_server::ls_types::Uri;
 
 /// Whether the server handles this document: a `file://` URI whose file name is
@@ -21,31 +23,40 @@ struct Document {
     /// The text as the editor last sent it, saved or not.
     text: String,
     /// The query for each `(name, spec)` pair found in the text at the last
-    /// open or save. A pair edited since has no query, and so no hint, until
-    /// the document is saved.
+    /// open or save whose text was valid JSON. A pair edited since has no
+    /// query, and so no hint, until the document is saved.
     queries: HashMap<(String, String), PackageQuery>,
 }
 
 impl Document {
     fn new(text: String) -> Document {
-        let queries = queries_in(&text);
-        Document { text, queries }
+        let mut document = Document {
+            text,
+            queries: HashMap::new(),
+        };
+        document.refresh_queries();
+        document
+    }
+
+    /// Recomputes the queries from the current text. Text that is not valid
+    /// JSON (an autosave mid-keystroke) keeps the previous queries, so hints
+    /// come back with the next valid edit instead of the next save.
+    fn refresh_queries(&mut self) {
+        let Some(entries) = parse_dependency_entries(&self.text) else {
+            return;
+        };
+        self.queries = entries
+            .into_iter()
+            .filter_map(|DependencyEntry { name, spec, .. }| {
+                let query = package_query(&name, &spec, None)?;
+                Some(((name, spec), query))
+            })
+            .collect();
     }
 
     fn needed(&self) -> Vec<PackageQuery> {
         self.queries.values().cloned().collect()
     }
-}
-
-/// The query for each `(name, spec)` pair of the dependency sections in `text`.
-fn queries_in(text: &str) -> HashMap<(String, String), PackageQuery> {
-    let mut queries = HashMap::new();
-    for DependencyEntry { name, spec, .. } in dependency_entries(text) {
-        if let Some(query) = package_query(&name, &spec, None) {
-            queries.insert((name, spec), query);
-        }
-    }
-    queries
 }
 
 impl Documents {
@@ -69,13 +80,14 @@ impl Documents {
     }
 
     /// Recomputes the queries of an open document from its current text and
-    /// returns them. Empty if the document is not open.
+    /// returns them; see [`Document::refresh_queries`] for text that does not
+    /// parse. Empty if the document is not open.
     pub(crate) fn save(&self, uri: &Uri) -> Vec<PackageQuery> {
         let mut open = self.open.lock().expect("documents lock");
         let Some(document) = open.get_mut(uri) else {
             return Vec::new();
         };
-        document.queries = queries_in(&document.text);
+        document.refresh_queries();
         document.needed()
     }
 
