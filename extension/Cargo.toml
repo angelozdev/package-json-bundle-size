@@ -1,0 +1,16 @@
+[package]
+name = "package-json-bundle-size"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/angelozdev/package-json-bundle-size"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"
+
+[dev-dependencies]
+toml = "0.9"
