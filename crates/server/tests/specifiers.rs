@@ -26,7 +26,7 @@ fn size_response_for(package: &str, response: ResponseTemplate) -> Mock {
         .respond_with(response)
 }
 
-async fn assert_no_error_ui(server: &TestServer) {
+fn assert_no_error_ui(server: &TestServer) {
     assert_eq!(
         server.notifications("textDocument/publishDiagnostics"),
         Vec::<serde_json::Value>::new()
@@ -118,7 +118,7 @@ async fn missing_package_shows_nothing_and_logs() {
         .await;
 
     assert_eq!(server.inlay_hints(&pkg).await, vec![]);
-    assert_no_error_ui(&server).await;
+    assert_no_error_ui(&server);
     server.shutdown().await;
 }
 
@@ -180,7 +180,7 @@ async fn server_error_is_retried_on_next_save() {
         server.wait_for_hints(&pkg, 1).await,
         vec![hint(2, 16, "312 B")]
     );
-    assert_no_error_ui(&server).await;
+    assert_no_error_ui(&server);
     server.shutdown().await;
 }
 
