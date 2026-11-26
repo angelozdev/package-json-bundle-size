@@ -275,3 +275,21 @@ fn directory_without_any_lockfile_has_none() {
     let dir = tempfile::tempdir().unwrap();
     assert!(load_in(&dir, "package.json").is_none());
 }
+
+#[test]
+fn package_lock_with_a_malformed_packages_section_is_an_error() {
+    for packages in ["[]", "\"node_modules/odd\"", "{ \"node_modules/odd\": [] }"] {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile = write(
+            dir.path(),
+            "package-lock.json",
+            &format!("{{ \"lockfileVersion\": 3, \"packages\": {packages} }}"),
+        );
+        let error = LockedVersions::load(
+            &dir.path().join("package.json"),
+            &[dir.path().to_path_buf()],
+        )
+        .unwrap_err();
+        assert_eq!(error.path, lockfile, "{packages}");
+    }
+}

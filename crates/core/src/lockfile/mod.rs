@@ -17,9 +17,37 @@ trait VersionSource: fmt::Debug + Send + Sync {
 
 /// Parses the contents of a lockfile for the package.json in directory
 /// `importer`, given relative to the lockfile's directory with `/` separators
-/// (`""` for the lockfile's own directory). The error is a human-readable
-/// reason.
-type ParseLockfile = fn(contents: &str, importer: &str) -> Result<Box<dyn VersionSource>, String>;
+/// (`""` for the lockfile's own directory).
+type ParseLockfile =
+    fn(contents: &str, importer: &str) -> Result<Box<dyn VersionSource>, ParseError>;
+
+/// Why the contents of a lockfile could not be parsed.
+#[derive(Debug)]
+enum ParseError {
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::Json(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ParseError::Json(err) => Some(err),
+        }
+    }
+}
+
+impl From<serde_json::Error> for ParseError {
+    fn from(err: serde_json::Error) -> Self {
+        ParseError::Json(err)
+    }
+}
 
 struct LockfileFormat {
     file_name: &'static str,
@@ -146,8 +174,10 @@ fn load_from_directory(
         let Some(contents) = read_if_exists(&path)? else {
             continue;
         };
-        let source = (format.parse)(&contents, importer)
-            .map_err(|message| LockfileError { path, message })?;
+        let source = (format.parse)(&contents, importer).map_err(|err| LockfileError {
+            path,
+            message: err.to_string(),
+        })?;
         return Ok(Some(LockedVersions { source }));
     }
     Ok(None)

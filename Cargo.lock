@@ -70,6 +70,7 @@ dependencies = [
  "jsonc-parser",
  "node-semver",
  "proptest",
+ "serde",
  "serde_json",
  "tempfile",
 ]

@@ -1,27 +1,39 @@
 //! `package-lock.json`: lockfileVersion 2 and 3 list every installed package
 //! under `packages`, keyed by its `node_modules` path.
 
-use serde_json::{Map, Value};
+use std::collections::HashMap;
 
-use super::VersionSource;
+use serde::Deserialize;
+
+use super::{ParseError, VersionSource};
+
+/// The part of a `package-lock.json` this crate reads. A lockfile without a
+/// `packages` section (lockfileVersion 1) parses but resolves nothing.
+#[derive(Deserialize)]
+struct Document {
+    #[serde(default)]
+    packages: HashMap<String, Package>,
+}
+
+/// One installed package, or a link to a workspace directory.
+#[derive(Debug, Deserialize)]
+struct Package {
+    version: Option<String>,
+    #[serde(default)]
+    link: bool,
+}
 
 #[derive(Debug)]
 struct NpmLockfile {
-    packages: Map<String, Value>,
+    packages: HashMap<String, Package>,
     importer: String,
 }
 
-/// Parses a `package-lock.json` for the package.json in `importer`. A lockfile
-/// without a `packages` section (lockfileVersion 1) parses but resolves
-/// nothing.
-pub(super) fn parse(contents: &str, importer: &str) -> Result<Box<dyn VersionSource>, String> {
-    let mut document: Value = serde_json::from_str(contents).map_err(|err| err.to_string())?;
-    let packages = match document.get_mut("packages").map(Value::take) {
-        Some(Value::Object(packages)) => packages,
-        _ => Map::new(),
-    };
+/// Parses a `package-lock.json` for the package.json in `importer`.
+pub(super) fn parse(contents: &str, importer: &str) -> Result<Box<dyn VersionSource>, ParseError> {
+    let document: Document = serde_json::from_str(contents)?;
     Ok(Box::new(NpmLockfile {
-        packages,
+        packages: document.packages,
         importer: importer.to_owned(),
     }))
 }
@@ -31,10 +43,10 @@ impl VersionSource for NpmLockfile {
         let entry = self
             .candidate_keys(name)
             .find_map(|key| self.packages.get(&key))?;
-        if entry.get("link").and_then(Value::as_bool) == Some(true) {
+        if entry.link {
             return None;
         }
-        entry.get("version")?.as_str().map(str::to_owned)
+        entry.version.clone()
     }
 }
 
