@@ -55,14 +55,27 @@ fn download_url(asset: &str) -> String {
     format!("https://github.com/{REPO}/releases/download/v{VERSION}/{asset}")
 }
 
+const STAGING_SUFFIX: &str = ".partial";
+
 fn install_dir_prefix() -> String {
     format!("{SERVER_NAME}-v")
 }
 
-/// The directory, relative to the extension work directory, that the release
-/// archive of this extension's version is extracted into.
+/// The directory, relative to the extension work directory, that holds the
+/// release archive of this extension's version once it is fully installed.
+///
+/// This directory is only ever created by renaming a complete staging
+/// directory (see [`staging_dir`]), so a binary found in it can be trusted.
 fn install_dir() -> String {
     format!("{}{VERSION}", install_dir_prefix())
+}
+
+/// The sibling of [`install_dir`] that the release archive is downloaded and
+/// prepared in before it is renamed to the install directory. A staging
+/// directory found at the start of an install is the debris of an interrupted
+/// one and is never trusted.
+fn staging_dir() -> String {
+    format!("{}{STAGING_SUFFIX}", install_dir())
 }
 
 fn binary_file_name(os: zed::Os) -> String {
@@ -72,21 +85,33 @@ fn binary_file_name(os: zed::Os) -> String {
     }
 }
 
-/// The path of the downloaded server binary, relative to the extension work
-/// directory, which Zed resolves when it launches the command.
-fn binary_path(os: zed::Os) -> String {
-    format!("{}/{}", install_dir(), binary_file_name(os))
+fn binary_path_in(dir: &str, os: zed::Os) -> String {
+    format!("{dir}/{}", binary_file_name(os))
 }
 
-/// Whether a work directory entry is the install directory of a version other
-/// than `current`.
+/// The path of the installed server binary, relative to the extension work
+/// directory, which Zed resolves when it launches the command.
+fn binary_path(os: zed::Os) -> String {
+    binary_path_in(&install_dir(), os)
+}
+
+/// The path the server binary has while it is still in the staging directory.
+fn staged_binary_path(os: zed::Os) -> String {
+    binary_path_in(&staging_dir(), os)
+}
+
+/// Whether a work directory entry is an install or staging directory other
+/// than `current`, the install directory of this version. A staging directory
+/// is always stale: it only exists while an install is in progress, and
+/// [`install_server`] sweeps stale entries only after its own rename.
 fn is_stale_install(entry: &str, current: &str) -> bool {
     entry.starts_with(&install_dir_prefix()) && entry != current
 }
 
-/// Deletes the install directories of other versions from the work directory.
-/// Best effort: a leftover directory does not affect the current install, so
-/// failures are ignored.
+/// Deletes the install and staging directories of other versions, and any
+/// leftover staging directory, from the work directory. Best effort: a
+/// leftover directory does not affect the current install, so failures are
+/// ignored. The current install directory is never deleted.
 fn remove_stale_installs() {
     let Ok(entries) = std::fs::read_dir(".") else {
         return;
@@ -97,6 +122,13 @@ fn remove_stale_installs() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Deletes a directory if it exists. Best effort: callers only use it on
+/// directories whose content they would not trust anyway, so a failure is
+/// ignored and the following step reports any real problem.
+fn discard_dir(dir: &str) {
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[derive(Debug)]
@@ -113,6 +145,11 @@ enum InstallError {
         path: String,
         message: String,
     },
+    Publish {
+        from: String,
+        to: String,
+        message: String,
+    },
 }
 
 impl fmt::Display for InstallError {
@@ -126,14 +163,59 @@ impl fmt::Display for InstallError {
             Self::MakeExecutable { path, message } => {
                 write!(f, "cannot make {path} executable: {message}")
             }
+            Self::Publish { from, to, message } => {
+                write!(f, "cannot move {from} to {to}: {message}")
+            }
         }
     }
 }
 
 impl std::error::Error for InstallError {}
 
-/// Returns the path of the server binary in the install directory, downloading
-/// the release archive for this platform first when it is not there yet.
+/// Downloads the release archive into the staging directory, makes the binary
+/// executable there (not needed on Windows), and renames the staging directory
+/// to the install directory. Any install directory already present is
+/// discarded first: the caller only gets here when it holds no usable binary.
+/// The rename is the last step, so the install directory never holds a
+/// partial install.
+fn stage_and_publish(
+    os: zed::Os,
+    asset: &str,
+    file_type: zed::DownloadedFileType,
+) -> Result<(), InstallError> {
+    let url = download_url(asset);
+    let staging = staging_dir();
+    zed::download_file(&url, &staging, file_type)
+        .map_err(|message| InstallError::Download { url, message })?;
+    if !matches!(os, zed::Os::Windows) {
+        let staged_binary = staged_binary_path(os);
+        zed::make_file_executable(&staged_binary).map_err(|message| {
+            InstallError::MakeExecutable {
+                path: staged_binary,
+                message,
+            }
+        })?;
+    }
+    let install = install_dir();
+    discard_dir(&install);
+    std::fs::rename(&staging, &install).map_err(|err| InstallError::Publish {
+        from: staging,
+        to: install,
+        message: err.to_string(),
+    })
+}
+
+/// Returns the path of the server binary in the install directory,
+/// downloading the release archive for this platform first when the install
+/// directory does not hold the binary.
+///
+/// Only the install directory is consulted to decide whether the server is
+/// installed. It appears atomically, by renaming a fully prepared staging
+/// directory, so an interrupted or failed install (including Zed being killed
+/// mid-download) leaves no binary there and the next start retries. The
+/// staging directory of an earlier attempt is removed before a new download
+/// starts, and again if the attempt fails. After a successful install the
+/// directories of other versions are removed.
 fn install_server(language_server_id: &zed::LanguageServerId) -> Result<String, InstallError> {
     let (os, arch) = zed::current_platform();
     let (asset, file_type) =
@@ -147,15 +229,12 @@ fn install_server(language_server_id: &zed::LanguageServerId) -> Result<String, 
         language_server_id,
         &zed::LanguageServerInstallationStatus::Downloading,
     );
-    let url = download_url(&asset);
-    zed::download_file(&url, &install_dir(), file_type)
-        .map_err(|message| InstallError::Download { url, message })?;
-    if !matches!(os, zed::Os::Windows) {
-        zed::make_file_executable(&binary).map_err(|message| InstallError::MakeExecutable {
-            path: binary.clone(),
-            message,
-        })?;
+    discard_dir(&staging_dir());
+    let published = stage_and_publish(os, &asset, file_type);
+    if published.is_err() {
+        discard_dir(&staging_dir());
     }
+    published?;
     remove_stale_installs();
     Ok(binary)
 }
@@ -218,7 +297,7 @@ mod registration {
 mod tests {
     use super::{
         SERVER_NAME, asset_name, binary_path, cache_dir_arg, download_url, install_dir,
-        is_stale_install,
+        is_stale_install, staged_binary_path, staging_dir,
     };
     use zed_extension_api as zed;
 
@@ -343,6 +422,30 @@ mod tests {
     }
 
     #[test]
+    fn staging_dir_is_a_sibling_named_after_the_install_dir() {
+        assert_eq!(
+            staging_dir(),
+            format!("package-json-bundle-size-lsp-v{VERSION}.partial")
+        );
+        assert_ne!(staging_dir(), install_dir());
+    }
+
+    #[test]
+    fn staged_binary_path_is_inside_the_staging_dir_not_the_install_dir() {
+        assert_eq!(
+            staged_binary_path(zed::Os::Linux),
+            format!("package-json-bundle-size-lsp-v{VERSION}.partial/package-json-bundle-size-lsp")
+        );
+        assert_eq!(
+            staged_binary_path(zed::Os::Windows),
+            format!(
+                "package-json-bundle-size-lsp-v{VERSION}.partial/package-json-bundle-size-lsp.exe"
+            )
+        );
+        assert!(!staged_binary_path(zed::Os::Mac).starts_with(&format!("{}/", install_dir())));
+    }
+
+    #[test]
     fn other_versions_are_stale_installs() {
         let current = install_dir();
         assert!(is_stale_install(
@@ -353,6 +456,20 @@ mod tests {
             "package-json-bundle-size-lsp-v99.0.0",
             &current
         ));
+    }
+
+    #[test]
+    fn leftover_staging_dirs_of_any_version_are_stale_installs() {
+        let current = install_dir();
+        assert!(is_stale_install(
+            "package-json-bundle-size-lsp-v0.0.1.partial",
+            &current
+        ));
+        assert!(is_stale_install(
+            "package-json-bundle-size-lsp-v99.0.0.partial",
+            &current
+        ));
+        assert!(is_stale_install(&staging_dir(), &current));
     }
 
     #[test]
