@@ -26,6 +26,11 @@ enum SizeState {
     Unavailable,
 }
 
+/// How long to wait for the client to answer a `workspace/inlayHint/refresh`
+/// request. Past it the request counts as answered, so that a client that
+/// never replies cannot keep every later refresh from being sent.
+const REFRESH_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Where the `workspace/inlayHint/refresh` requests stand. A refresh sent
 /// after a size became known shows it, so requests that come in while one is
 /// in flight need only one more refresh between them.
@@ -239,30 +244,152 @@ impl Sizes {
     /// At most one request is in flight at a time: when one already is, this
     /// returns at once and that request's sender sends one more after the
     /// answer, so the final state is always followed by a refresh without a
-    /// burst of requests in between.
+    /// burst of requests in between. A client that has not answered within
+    /// [`REFRESH_REPLY_TIMEOUT`] is treated as having answered, and the
+    /// timeout is logged.
     async fn refresh_hints(&self) {
         if !self.refresh_supported.load(Ordering::Relaxed) {
             return;
         }
-        if !lock(&self.refresh).request() {
+        refresh_until_settled(
+            &self.refresh,
+            REFRESH_REPLY_TIMEOUT,
+            || async move {
+                self.client
+                    .inlay_hint_refresh()
+                    .await
+                    .map_err(|err| err.to_string())
+            },
+            |problem| async move { self.client.log_message(MessageType::LOG, problem).await },
+        )
+        .await;
+    }
+}
+
+/// Sends a refresh with `send` unless one is already in flight, and keeps
+/// sending while requests come in meanwhile; see [`Sizes::refresh_hints`]. A
+/// request the client has not answered after `reply_timeout` counts as
+/// answered, so that the refreshes after it are not held back. A request that
+/// fails, or is not answered in time, is reported to `log`.
+async fn refresh_until_settled<Sent, Logged>(
+    state: &Mutex<RefreshState>,
+    reply_timeout: Duration,
+    send: impl Fn() -> Sent,
+    log: impl Fn(String) -> Logged,
+) where
+    Sent: Future<Output = Result<(), String>>,
+    Logged: Future<Output = ()>,
+{
+    if !lock(state).request() {
+        return;
+    }
+    loop {
+        match tokio::time::timeout(reply_timeout, send()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => log(format!("inlay hint refresh failed: {err}")).await,
+            Err(_) => {
+                log(format!(
+                    "inlay hint refresh not answered within {reply_timeout:?}"
+                ))
+                .await;
+            }
+        }
+        if !lock(state).complete() {
             return;
         }
-        loop {
-            self.send_refresh().await;
-            if !lock(&self.refresh).complete() {
-                return;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+    const LONG_ENOUGH_TO_SETTLE: Duration = Duration::from_secs(60);
+
+    struct FakeClient {
+        unanswered: usize,
+        sent: AtomicUsize,
+        logs: Mutex<Vec<String>>,
+    }
+
+    impl FakeClient {
+        fn never_answering_the_first(unanswered: usize) -> FakeClient {
+            FakeClient {
+                unanswered,
+                sent: AtomicUsize::new(0),
+                logs: Mutex::new(Vec::new()),
             }
+        }
+
+        fn sent(&self) -> usize {
+            self.sent.load(Ordering::SeqCst)
+        }
+
+        fn logs(&self) -> Vec<String> {
+            lock(&self.logs).clone()
+        }
+
+        async fn refresh(&self) -> Result<(), String> {
+            if self.sent.fetch_add(1, Ordering::SeqCst) < self.unanswered {
+                return std::future::pending().await;
+            }
+            Ok(())
+        }
+
+        async fn ask(&self, state: &Mutex<RefreshState>) {
+            refresh_until_settled(
+                state,
+                REPLY_TIMEOUT,
+                || self.refresh(),
+                |problem| async move { lock(&self.logs).push(problem) },
+            )
+            .await;
         }
     }
 
-    async fn send_refresh(&self) {
-        if let Err(err) = self.client.inlay_hint_refresh().await {
-            self.client
-                .log_message(
-                    MessageType::LOG,
-                    format!("inlay hint refresh failed: {err}"),
-                )
-                .await;
-        }
+    async fn settles<T>(attempt: impl Future<Output = T>) -> bool {
+        tokio::time::timeout(LONG_ENOUGH_TO_SETTLE, attempt)
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn follow_up_requested_while_a_refresh_is_unanswered_is_sent_after_the_timeout() {
+        let state = Mutex::new(RefreshState::Idle);
+        let client = FakeClient::never_answering_the_first(1);
+
+        let settled = settles(async {
+            tokio::join!(client.ask(&state), client.ask(&state));
+        })
+        .await;
+
+        assert!(settled, "the unanswered refresh held the gate forever");
+        assert_eq!(client.sent(), 2);
+        assert_eq!(
+            client.logs(),
+            vec![format!(
+                "inlay hint refresh not answered within {REPLY_TIMEOUT:?}"
+            )]
+        );
+        assert!(matches!(*lock(&state), RefreshState::Idle));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_requested_after_an_unanswered_one_timed_out_is_sent() {
+        let state = Mutex::new(RefreshState::Idle);
+        let client = FakeClient::never_answering_the_first(1);
+
+        let first_settled = settles(client.ask(&state)).await;
+        client.ask(&state).await;
+
+        assert!(
+            first_settled,
+            "the unanswered refresh held the gate forever"
+        );
+        assert_eq!(client.sent(), 2);
+        assert!(matches!(*lock(&state), RefreshState::Idle));
     }
 }
