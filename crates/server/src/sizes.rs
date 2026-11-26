@@ -13,8 +13,9 @@ use crate::bundlephobia::{Bundlephobia, FetchError};
 enum SizeState {
     Pending,
     Known(u64),
-    /// The API has no size for this query (a 4xx answer). Kept in memory only:
-    /// the session does not ask again, a restart does.
+    /// The API has no size for this query (a 4xx answer other than 408 and
+    /// 429, see [`FetchError::Unavailable`]). Kept in memory only: the session
+    /// does not ask again, a restart does.
     Unavailable,
 }
 
@@ -76,7 +77,7 @@ impl Sizes {
             let sizes = Arc::clone(self);
             tokio::spawn(async move { sizes.fetch(query).await });
         }
-        if any_known {
+        if any_known && self.refresh_supported.load(Ordering::Relaxed) {
             let sizes = Arc::clone(self);
             tokio::spawn(async move { sizes.refresh_hints().await });
         }
@@ -89,22 +90,21 @@ impl Sizes {
                 self.refresh_hints().await;
             }
             Err(err) => {
-                self.record_failure(&query, &err);
-                self.client
-                    .log_message(MessageType::LOG, format!("{query}: {err}"))
-                    .await;
+                let message = format!("{query}: {err}");
+                self.record_failure(query, &err);
+                self.client.log_message(MessageType::LOG, message).await;
             }
         }
     }
 
     /// Remembers only failures that would repeat; a transient one leaves the
     /// query without state so that the next open or save tries it again.
-    fn record_failure(&self, query: &PackageQuery, err: &FetchError) {
+    fn record_failure(&self, query: PackageQuery, err: &FetchError) {
         match err {
-            FetchError::Unavailable { .. } => self.set(query.clone(), SizeState::Unavailable),
+            FetchError::Unavailable { .. } => self.set(query, SizeState::Unavailable),
             FetchError::RetryableStatus { .. }
             | FetchError::Request(_)
-            | FetchError::InvalidResponse => self.forget(query),
+            | FetchError::InvalidResponse => self.forget(&query),
         }
     }
 
