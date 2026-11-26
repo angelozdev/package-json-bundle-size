@@ -2,6 +2,7 @@
 
 mod npm;
 mod pnpm;
+mod yarn;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -27,6 +28,7 @@ type ParseLockfile =
 enum ParseError {
     Json(serde_json::Error),
     Yaml(serde_saphyr::Error),
+    Yarn(yarn_lock_parser::YarnLockError),
 }
 
 impl fmt::Display for ParseError {
@@ -34,6 +36,7 @@ impl fmt::Display for ParseError {
         match self {
             ParseError::Json(err) => fmt::Display::fmt(err, f),
             ParseError::Yaml(err) => fmt::Display::fmt(err.without_snippet(), f),
+            ParseError::Yarn(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -43,6 +46,7 @@ impl std::error::Error for ParseError {
         match self {
             ParseError::Json(err) => Some(err),
             ParseError::Yaml(err) => Some(err),
+            ParseError::Yarn(err) => Some(err),
         }
     }
 }
@@ -56,6 +60,12 @@ impl From<serde_json::Error> for ParseError {
 impl From<serde_saphyr::Error> for ParseError {
     fn from(err: serde_saphyr::Error) -> Self {
         ParseError::Yaml(err)
+    }
+}
+
+impl From<yarn_lock_parser::YarnLockError> for ParseError {
+    fn from(err: yarn_lock_parser::YarnLockError) -> Self {
+        ParseError::Yarn(err)
     }
 }
 
@@ -74,6 +84,10 @@ const FORMATS: &[LockfileFormat] = &[
     LockfileFormat {
         file_name: "pnpm-lock.yaml",
         parse: pnpm::parse,
+    },
+    LockfileFormat {
+        file_name: "yarn.lock",
+        parse: yarn::parse,
     },
 ];
 
@@ -111,8 +125,8 @@ impl LockedVersions {
     /// the supported lockfiles are tried in a fixed order and the first one
     /// that exists wins, so a lockfile above the workspace root is never used.
     ///
-    /// `package-lock.json` and `pnpm-lock.yaml` are supported, in that order of
-    /// priority.
+    /// `package-lock.json`, `pnpm-lock.yaml` and `yarn.lock` (classic and
+    /// Berry) are supported, in that order of priority.
     ///
     /// # Errors
     ///

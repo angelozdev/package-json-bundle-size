@@ -19,6 +19,7 @@ jsonc-parser = "0.34.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+yarn-lock-parser = "0.14.0"
 node-semver = "2.2.0"
 wiremock = "0.6.5"
 tempfile = "3"
