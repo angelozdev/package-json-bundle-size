@@ -575,9 +575,10 @@ impl TestServer {
             .into_iter()
             .filter(|log| log.message_type != MessageType::LOG)
             .collect();
-        assert!(
-            not_log.is_empty(),
-            "failures go only to window/logMessage with MessageType::LOG: {not_log:#?}"
+        assert_eq!(
+            not_log,
+            Vec::<LogMessage>::new(),
+            "failures go only to window/logMessage with MessageType::LOG"
         );
     }
 

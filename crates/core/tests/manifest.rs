@@ -20,7 +20,10 @@ fn entry_hint_goes_right_after_the_value() {
 
 #[test]
 fn invalid_json_yields_no_entries() {
-    assert!(dependency_entries("{ \"dependencies\": { \"a\": ").is_empty());
+    assert_eq!(
+        dependency_entries("{ \"dependencies\": { \"a\": "),
+        Vec::<DependencyEntry>::new()
+    );
 }
 
 #[test]
@@ -116,7 +119,10 @@ fn an_emoji_before_the_hint_counts_as_two_columns_not_four_bytes_or_one_char() {
 
 #[test]
 fn non_string_values_and_non_object_sections_are_ignored() {
-    assert!(dependency_entries(r#"{"dependencies":{"a":1},"devDependencies":["b"]}"#).is_empty());
+    assert_eq!(
+        dependency_entries(r#"{"dependencies":{"a":1},"devDependencies":["b"]}"#),
+        Vec::<DependencyEntry>::new()
+    );
 }
 
 #[test]

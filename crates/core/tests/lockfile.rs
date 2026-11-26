@@ -113,7 +113,7 @@ fn lockfile_error_names_the_file_and_the_problem() {
     )
     .unwrap_err();
     assert_eq!(error.path, lockfile);
-    assert!(!error.message.is_empty());
+    assert_ne!(error.message, "");
     assert_eq!(
         error.to_string(),
         format!("{}: {}", lockfile.display(), error.message)
@@ -442,7 +442,7 @@ fn corrupt_pnpm_lockfile_is_an_error_naming_the_file() {
         )
         .unwrap_err();
         assert_eq!(error.path, lockfile, "{contents}");
-        assert!(!error.message.is_empty(), "{contents}");
+        assert_ne!(error.message, "", "{contents}");
         assert!(!error.message.contains('\n'), "{}", error.message);
     }
 }
@@ -685,7 +685,7 @@ fn corrupt_yarn_lockfile_is_an_error_naming_the_file() {
         )
         .unwrap_err();
         assert_eq!(error.path, lockfile, "{contents}");
-        assert!(!error.message.is_empty(), "{contents}");
+        assert_ne!(error.message, "", "{contents}");
         assert!(!error.message.contains('\n'), "{}", error.message);
     }
 }

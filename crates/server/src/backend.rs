@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::future::ready;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -136,7 +137,10 @@ fn local_path(uri: &Uri) -> Option<PathBuf> {
 }
 
 impl LanguageServer for Backend {
-    async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+    fn initialize(
+        &self,
+        params: InitializeParams,
+    ) -> impl Future<Output = Result<InitializeResult>> + Send {
         let _ = self.workspace_roots.set(workspace_roots(&params).into());
         let refresh_supported = params
             .capabilities
@@ -147,7 +151,7 @@ impl LanguageServer for Backend {
         self.sizes.set_refresh_supported(refresh_supported);
 
         let save_without_text = true.into();
-        Ok(InitializeResult {
+        ready(Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 text_document_sync: Some(TextDocumentSyncCapability::Options(
                     TextDocumentSyncOptions {
@@ -161,11 +165,11 @@ impl LanguageServer for Backend {
                 ..Default::default()
             },
             ..Default::default()
-        })
+        }))
     }
 
-    async fn shutdown(&self) -> Result<()> {
-        Ok(())
+    fn shutdown(&self) -> impl Future<Output = Result<()>> + Send {
+        ready(Ok(()))
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -177,11 +181,12 @@ impl LanguageServer for Backend {
         self.update_queries(refresh).await;
     }
 
-    async fn did_change(&self, params: DidChangeTextDocumentParams) {
+    fn did_change(&self, params: DidChangeTextDocumentParams) -> impl Future<Output = ()> + Send {
         if let Some(whole_document) = params.content_changes.into_iter().last() {
             self.documents
                 .change(&params.text_document.uri, whole_document.text);
         }
+        ready(())
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
@@ -192,8 +197,9 @@ impl LanguageServer for Backend {
         }
     }
 
-    async fn did_close(&self, params: DidCloseTextDocumentParams) {
+    fn did_close(&self, params: DidCloseTextDocumentParams) -> impl Future<Output = ()> + Send {
         self.documents.close(&params.text_document.uri);
+        ready(())
     }
 
     /// Answers with the hints of the requested range, after waiting for the
