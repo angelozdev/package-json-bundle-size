@@ -221,6 +221,54 @@ async fn retry_after_pauses_requests() {
 }
 
 #[tokio::test]
+async fn rate_limited_query_is_retried_after_the_pause_without_a_save() {
+    let api = FakeApi::empty().await;
+    size_response_for("a@1.0.0", with_retry_after(429, "1"))
+        .up_to_n_times(1)
+        .mount(&api.server)
+        .await;
+    size_response_for("a@1.0.0", size_of(1000))
+        .mount(&api.server)
+        .await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", &package_json_with(r#"    "a": "1.0.0""#));
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    server
+        .wait_for_log("a@1.0.0: request failed (HTTP 429, retry after 1s)")
+        .await;
+    let paused_at = Instant::now();
+
+    let shown = server.wait_for_hints(&pkg, 1).await;
+
+    assert!(paused_at.elapsed() >= Duration::from_millis(900));
+    assert_eq!(shown, vec![hint(2, 16, "1 kB")]);
+    assert_eq!(api.requested().await, vec!["a@1.0.0", "a@1.0.0"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn rate_limited_query_stops_retrying_after_three_attempts_until_the_next_save() {
+    let api = FakeApi::empty().await;
+    size_response_for("a@1.0.0", with_retry_after(429, "1"))
+        .mount(&api.server)
+        .await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", &package_json_with(r#"    "a": "1.0.0""#));
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+    wait_until_requested(&api, 3).await;
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let attempts_before_save = api.requested().await.len();
+    server.save(&pkg).await;
+    wait_until_requested(&api, 4).await;
+
+    assert_eq!(attempts_before_save, 3);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn service_unavailable_with_retry_after_is_rate_limited() {
     let api = FakeApi::empty().await;
     size_response_for("a@1.0.0", with_retry_after(503, "120"))

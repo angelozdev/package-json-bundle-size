@@ -49,7 +49,7 @@ The server only handles files named exactly `package.json`; every other JSON fil
 
 Hints are computed when `package.json` is opened and when it is saved. A dependency whose version you have edited has no hint until you save. Sizes arrive as the answers come in, so on a cold cache a large `package.json` fills in gradually.
 
-If a size cannot be fetched (the package or version is unknown to bundlephobia, the network is down, bundlephobia is limiting requests), no hint is shown and no error appears in the editor. The reason is written to the server log: run `dev: open language server logs` in Zed and pick `package-json-bundle-size-lsp`. A package that bundlephobia has no size for is not asked again until the server restarts; other failures are retried the next time you open or save the file.
+If a size cannot be fetched (the package or version is unknown to bundlephobia, the network is down, bundlephobia is limiting requests), no hint is shown and no error appears in the editor. The reason is written to the server log: run `dev: open language server logs` in Zed and pick `package-json-bundle-size-lsp`. A package that bundlephobia has no size for is not asked again until the server restarts. When bundlephobia is limiting requests, the server waits as long as it asks and tries again on its own, up to three attempts per package. Other failures are retried the next time you open or save the file.
 
 ### Which version is measured
 
@@ -74,7 +74,7 @@ A dependency that your lockfile records as a local link is skipped too, even whe
 
 ## Network use and cache
 
-Sizes come from the bundlephobia.com API (`/api/size`). The server sends at most 4 requests at a time and at most 100 per 5 minutes. If bundlephobia answers `429`, or `503` with a `Retry-After` header in seconds, new requests wait for the time it asks (one minute for a `429` without the header).
+Sizes come from the bundlephobia.com API (`/api/size`). The server sends at most 4 requests at a time and at most 100 per 5 minutes. If bundlephobia answers `429`, or `503` with a `Retry-After` header in seconds, new requests wait for the time it asks (one minute for a `429` without the header), and the package that got that answer is asked again once the wait is over, up to three attempts in all.
 
 Zed starts a separate server for each worktree, and each one has its own request budget and its own in-memory cache. Bundlephobia limits requests per IP address, so several worktrees opened at once can together go over the limits above. The disk cache below is shared by the servers that use the same cache directory, so a version measured by one is not requested again by the others.
 

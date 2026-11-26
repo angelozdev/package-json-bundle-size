@@ -16,6 +16,12 @@ const MAX_CONCURRENT_REQUESTS: usize = 4;
 const MAX_REQUESTS_PER_WINDOW: usize = 100;
 const REQUEST_WINDOW: Duration = Duration::from_secs(300);
 
+/// How many times one query is sent while the API keeps answering that it is
+/// limiting the request rate. Each retry waits for the pause the API asked
+/// for; past this many answers the query is left for the next open or save,
+/// so a long throttling period does not keep it retrying forever.
+const MAX_ATTEMPTS_WHILE_RATE_LIMITED: usize = 3;
+
 /// What the session knows about one query.
 enum SizeState {
     Pending,
@@ -158,7 +164,7 @@ impl Sizes {
             self.publish(query, bytes).await;
             return;
         }
-        match self.request_size(&query).await {
+        match self.request_size_retrying_rate_limits(&query).await {
             Ok(bytes) => {
                 self.write_to_disk(&query, bytes).await;
                 self.publish(query, bytes).await;
@@ -167,6 +173,32 @@ impl Sizes {
                 let message = format!("{query}: {err}");
                 self.record_failure(query, &err);
                 self.client.log_message(MessageType::LOG, message).await;
+            }
+        }
+    }
+
+    /// Asks the API for the size and, while it answers that it is limiting
+    /// the request rate, asks again once its pause is over, up to
+    /// [`MAX_ATTEMPTS_WHILE_RATE_LIMITED`] times in all. The query stays
+    /// pending meanwhile, so an open or save does not start a second fetch of
+    /// it. Every rate-limited answer that is retried is logged; the last one
+    /// is returned like any other failure.
+    async fn request_size_retrying_rate_limits(
+        &self,
+        query: &PackageQuery,
+    ) -> Result<u64, FetchError> {
+        let mut attempts = 1;
+        loop {
+            match self.request_size(query).await {
+                Err(err @ FetchError::RateLimited { .. })
+                    if attempts < MAX_ATTEMPTS_WHILE_RATE_LIMITED =>
+                {
+                    attempts += 1;
+                    self.client
+                        .log_message(MessageType::LOG, format!("{query}: {err}"))
+                        .await;
+                }
+                result => return result,
             }
         }
     }
