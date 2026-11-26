@@ -19,7 +19,7 @@ enum SizeState {
 }
 
 /// Session state of every query: starts fetches and tells the client to
-/// refresh its hints when a size arrives.
+/// refresh its hints when a size arrives or a document asks for known sizes.
 pub(crate) struct Sizes {
     states: Mutex<HashMap<PackageQuery, SizeState>>,
     bundlephobia: Bundlephobia,
@@ -51,21 +51,34 @@ impl Sizes {
     }
 
     /// Starts a background fetch for each query the session has no state for: not
-    /// requested yet, or failed transiently.
+    /// requested yet, or failed transiently. If any query already has its size,
+    /// also asks the client to refresh its hints: the document may now point at
+    /// sizes the client has not drawn yet, such as a spec reverted to a version
+    /// fetched earlier, and no fetch will finish to trigger that refresh.
     pub(crate) fn request(self: &Arc<Self>, queries: impl IntoIterator<Item = PackageQuery>) {
         let mut fresh = Vec::new();
+        let mut any_known = false;
         {
             let mut states = self.states.lock().expect("sizes lock");
             for query in queries {
-                if let Entry::Vacant(slot) = states.entry(query.clone()) {
-                    slot.insert(SizeState::Pending);
-                    fresh.push(query);
+                match states.entry(query.clone()) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(SizeState::Pending);
+                        fresh.push(query);
+                    }
+                    Entry::Occupied(slot) => {
+                        any_known |= matches!(slot.get(), SizeState::Known(_));
+                    }
                 }
             }
         }
         for query in fresh {
             let sizes = Arc::clone(self);
             tokio::spawn(async move { sizes.fetch(query).await });
+        }
+        if any_known {
+            let sizes = Arc::clone(self);
+            tokio::spawn(async move { sizes.refresh_hints().await });
         }
     }
 
