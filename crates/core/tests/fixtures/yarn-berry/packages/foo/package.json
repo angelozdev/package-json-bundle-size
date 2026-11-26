@@ -1,0 +1,11 @@
+{
+  "name": "foo",
+  "version": "1.0.0",
+  "dependencies": {
+    "@types/node": "^20.0.0",
+    "left-pad": "npm:is-odd@^3.0.0",
+    "lodash": "^3.10.1",
+    "react": "18.2.0",
+    "react-dom": "18.2.0"
+  }
+}

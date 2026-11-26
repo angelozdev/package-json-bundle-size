@@ -1,0 +1,12 @@
+{
+  "name": "root",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "lodash": "^4.17.21"
+  },
+  "devDependencies": {
+    "is-odd": "^3.0.1"
+  },
+  "packageManager": "pnpm@11.1.2"
+}

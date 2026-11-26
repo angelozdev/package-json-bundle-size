@@ -1,0 +1,5 @@
+{
+  "name": "bar",
+  "version": "1.0.0",
+  "dependencies": { "foo": "*", "is-number": "^6.0.0" }
+}
