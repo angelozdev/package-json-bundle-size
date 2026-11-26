@@ -7,6 +7,7 @@ use tower_lsp_server::Client;
 use tower_lsp_server::ls_types::MessageType;
 
 use crate::bundlephobia::{Bundlephobia, FetchError};
+use crate::disk_cache::{DiskCache, DiskCacheError};
 use crate::lock::lock;
 
 /// What the session knows about one query.
@@ -24,15 +25,21 @@ enum SizeState {
 pub(crate) struct Sizes {
     states: Mutex<HashMap<PackageQuery, SizeState>>,
     bundlephobia: Bundlephobia,
+    disk_cache: Option<DiskCache>,
     client: Client,
     refresh_supported: AtomicBool,
 }
 
 impl Sizes {
-    pub(crate) fn new(client: Client, bundlephobia: Bundlephobia) -> Sizes {
+    pub(crate) fn new(
+        client: Client,
+        bundlephobia: Bundlephobia,
+        disk_cache: Option<DiskCache>,
+    ) -> Sizes {
         Sizes {
             states: Mutex::new(HashMap::new()),
             bundlephobia,
+            disk_cache,
             client,
             refresh_supported: AtomicBool::new(false),
         }
@@ -81,11 +88,18 @@ impl Sizes {
         }
     }
 
+    /// Looks the query up on disk and, failing that, asks the API. A size from
+    /// the API is stored on disk before it becomes visible, so any size a
+    /// client has seen is already kept for the next session.
     async fn fetch(&self, query: PackageQuery) {
+        if let Some(bytes) = self.read_from_disk(&query).await {
+            self.publish(query, bytes).await;
+            return;
+        }
         match self.bundlephobia.gzip_size(&query).await {
             Ok(bytes) => {
-                self.set(query, SizeState::Known(bytes));
-                self.refresh_hints().await;
+                self.write_to_disk(&query, bytes).await;
+                self.publish(query, bytes).await;
             }
             Err(err) => {
                 let message = format!("{query}: {err}");
@@ -93,6 +107,41 @@ impl Sizes {
                 self.client.log_message(MessageType::LOG, message).await;
             }
         }
+    }
+
+    async fn publish(&self, query: PackageQuery, bytes: u64) {
+        self.set(query, SizeState::Known(bytes));
+        self.refresh_hints().await;
+    }
+
+    /// The size kept on disk for `query`. A failure is logged and counts as a
+    /// missing entry.
+    async fn read_from_disk(&self, query: &PackageQuery) -> Option<u64> {
+        let disk_cache = self.disk_cache.as_ref()?;
+        match disk_cache.read(query).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.log_disk_cache_failure(query, &err).await;
+                None
+            }
+        }
+    }
+
+    /// Keeps `bytes` on disk for later sessions. A failure is logged and
+    /// otherwise ignored.
+    async fn write_to_disk(&self, query: &PackageQuery, bytes: u64) {
+        let Some(disk_cache) = self.disk_cache.as_ref() else {
+            return;
+        };
+        if let Err(err) = disk_cache.write(query, bytes).await {
+            self.log_disk_cache_failure(query, &err).await;
+        }
+    }
+
+    async fn log_disk_cache_failure(&self, query: &PackageQuery, err: &DiskCacheError) {
+        self.client
+            .log_message(MessageType::LOG, format!("{query}: {err}"))
+            .await;
     }
 
     /// Remembers only failures that would repeat; a transient one leaves the

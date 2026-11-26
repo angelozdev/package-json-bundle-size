@@ -14,6 +14,7 @@ use tower_lsp_server::{Client, LanguageServer};
 
 use crate::Config;
 use crate::bundlephobia::Bundlephobia;
+use crate::disk_cache::DiskCache;
 use crate::documents::{Documents, Refresh, is_package_json};
 use crate::sizes::Sizes;
 
@@ -33,6 +34,7 @@ impl Backend {
             sizes: Arc::new(Sizes::new(
                 client.clone(),
                 Bundlephobia::new(&config.api_url),
+                config.cache_dir.as_deref().map(DiskCache::new),
             )),
             client,
             workspace_roots: OnceLock::new(),

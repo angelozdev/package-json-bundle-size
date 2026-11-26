@@ -23,6 +23,7 @@ yarn-lock-parser = "0.14.0"
 node-semver = "2.2.0"
 wiremock = "0.6.5"
 tempfile = "3"
+dirs = "7.0.0"
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

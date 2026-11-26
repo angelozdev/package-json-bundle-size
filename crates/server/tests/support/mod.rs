@@ -217,12 +217,14 @@ pub(crate) struct TestServer {
     shared: Arc<Shared>,
     next_id: u64,
     next_version: i32,
+    private_cache: Option<TempDir>,
 }
 
 impl TestServer {
     /// Spawns the server pointed at `api_url` and performs the LSP handshake
     /// with `workspace_root` as the only workspace folder, advertising support
-    /// for inlay hint refresh.
+    /// for inlay hint refresh. The server gets a fresh, empty cache directory
+    /// of its own, so no test reads or writes the real system cache.
     pub(crate) async fn start(api_url: &str, workspace_root: &Path) -> TestServer {
         TestServer::start_with_roots(api_url, ClientRoots::WorkspaceFolder(workspace_root)).await
     }
@@ -230,8 +232,32 @@ impl TestServer {
     /// Like [`TestServer::start`], with the project root announced the way
     /// `roots` says.
     pub(crate) async fn start_with_roots(api_url: &str, roots: ClientRoots<'_>) -> TestServer {
+        let cache = TempDir::new().expect("create temp cache dir");
+        let mut server = TestServer::launch(api_url, roots, cache.path()).await;
+        server.private_cache = Some(cache);
+        server
+    }
+
+    /// Like [`TestServer::start`], with the server caching sizes in
+    /// `cache_dir`, so that two servers can share one cache.
+    pub(crate) async fn start_with_cache(
+        api_url: &str,
+        workspace_root: &Path,
+        cache_dir: &Path,
+    ) -> TestServer {
+        TestServer::launch(
+            api_url,
+            ClientRoots::WorkspaceFolder(workspace_root),
+            cache_dir,
+        )
+        .await
+    }
+
+    async fn launch(api_url: &str, roots: ClientRoots<'_>, cache_dir: &Path) -> TestServer {
         let mut child = Command::new(env!("CARGO_BIN_EXE_package-json-bundle-size-lsp"))
             .args(["--api-url", api_url])
+            .arg("--cache-dir")
+            .arg(cache_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -253,6 +279,7 @@ impl TestServer {
             shared,
             next_id: 1,
             next_version: 1,
+            private_cache: None,
         };
         server
             .request(

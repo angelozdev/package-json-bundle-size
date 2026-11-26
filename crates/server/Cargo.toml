@@ -13,9 +13,10 @@ workspace = true
 [dependencies]
 bundle-size-core = { path = "../core" }
 tower-lsp-server.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "sync", "time", "fs"] }
 reqwest.workspace = true
 rustls.workspace = true
+dirs.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
