@@ -30,10 +30,14 @@ const ARCHIVE_SUFFIXES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 /// bundlephobia cannot measure those, and that wins over any locked version.
 ///
 /// For an `npm:real-name@range` alias the query is for the real package. The
-/// version is the locked one when known, otherwise the minimum the range
-/// allows; dist-tags (`latest`, `next`) and wildcards ask for the latest. An
-/// alias without a package name (`npm:`, `npm:@1.0.0`) or with a scope but no
-/// package name (`npm:@scope`, `npm:@latest`) yields `None`.
+/// version is the locked one when it is known and satisfies the range (for an
+/// alias, the alias's range): a lockfile that predates an edit of the
+/// package.json is stale, and its version is ignored. Otherwise it is the
+/// minimum the range allows; dist-tags (`latest`, `next`) and wildcards ask for
+/// the latest. A range that is not semver, such as a dist-tag, or that has no
+/// bounds, such as `*`, accepts any locked version. An alias without a package
+/// name (`npm:`, `npm:@1.0.0`) or with a scope but no package name
+/// (`npm:@scope`, `npm:@latest`) yields `None`.
 ///
 /// # Examples
 ///
@@ -50,6 +54,9 @@ const ARCHIVE_SUFFIXES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 ///
 /// let locked = package_query("lodash", "^4.17.0", Some("4.17.21"));
 /// assert_eq!(locked.map(|query| query.to_string()), Some("lodash@4.17.21".into()));
+///
+/// let stale = package_query("lodash", "^5.0.0", Some("4.17.21"));
+/// assert_eq!(stale.map(|query| query.to_string()), Some("lodash@5.0.0".into()));
 ///
 /// let alias = package_query("left-pad", "npm:is-odd@^3.0.0", None);
 /// assert_eq!(alias.map(|query| query.name), Some("is-odd".into()));
@@ -68,6 +75,7 @@ pub fn package_query(name: &str, spec: &str, locked_version: Option<&str>) -> Op
     Some(PackageQuery {
         name: name.to_owned(),
         version: locked_version
+            .filter(|locked| locked_version_fits(locked, range))
             .map(str::to_owned)
             .or_else(|| min_version(range)),
     })
@@ -92,6 +100,20 @@ fn is_registry_range(range: &str) -> bool {
         && !ARCHIVE_SUFFIXES
             .iter()
             .any(|suffix| range.ends_with(suffix))
+}
+
+/// Whether a locked version may stand for `range`: it satisfies it, or the two
+/// cannot be compared (a dist-tag or another non-semver range, an unparseable
+/// locked version) or the range has no bounds (`*`).
+fn locked_version_fits(locked: &str, range: &str) -> bool {
+    let (Ok(range), Ok(locked)) = (Range::parse(range), Version::parse(locked)) else {
+        return true;
+    };
+    is_wildcard(&range) || range.satisfies(&locked)
+}
+
+fn is_wildcard(range: &Range) -> bool {
+    Range::parse("*").is_ok_and(|wildcard| *range == wildcard)
 }
 
 /// Minimum version a semver range allows. `None` when the spec does not parse

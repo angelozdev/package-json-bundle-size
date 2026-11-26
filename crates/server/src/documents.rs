@@ -53,7 +53,8 @@ struct Document {
 
 impl Document {
     /// Recomputes the queries from `text`, measuring the locked version of each
-    /// dependency when `locked` has one and the minimum of its range otherwise.
+    /// dependency when `locked` has one that satisfies its range and the
+    /// minimum of its range otherwise.
     /// Text that is not valid JSON (an autosave mid-keystroke) keeps the
     /// previous queries, so hints come back with the next valid edit instead
     /// of the next save.

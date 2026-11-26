@@ -146,3 +146,88 @@ fn skipped_specifier_wins_over_locked_version() {
         None
     );
 }
+
+#[test]
+fn stale_locked_version_outside_the_range_is_ignored() {
+    assert_eq!(
+        package_query("express", "^5.0.0", Some("4.18.1")),
+        Some(PackageQuery {
+            name: "express".into(),
+            version: Some("5.0.0".into())
+        })
+    );
+}
+
+#[test]
+fn locked_version_inside_the_range_is_used() {
+    assert_eq!(
+        package_query("lodash", "^4.17.0", Some("4.17.21")),
+        Some(PackageQuery {
+            name: "lodash".into(),
+            version: Some("4.17.21".into())
+        })
+    );
+}
+
+#[test]
+fn dist_tag_accepts_any_locked_version() {
+    for spec in ["latest", "next", "beta", "*", "", "x"] {
+        assert_eq!(
+            package_query("react", spec, Some("4.18.1"))
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("4.18.1"),
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn wildcard_accepts_a_locked_prerelease() {
+    for spec in ["*", "", "x"] {
+        assert_eq!(
+            package_query("react", spec, Some("19.0.0-rc.1"))
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("19.0.0-rc.1"),
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn alias_range_is_checked_against_locked_version() {
+    let locked_version = |spec, locked| {
+        package_query("x", spec, Some(locked))
+            .unwrap()
+            .version
+            .unwrap()
+    };
+    assert_eq!(locked_version("npm:foo@^1.0.0", "2.0.0"), "1.0.0");
+    assert_eq!(locked_version("npm:foo@^1.0.0", "1.4.2"), "1.4.2");
+    assert_eq!(locked_version("npm:@scope/foo@~2.1.0", "2.2.0"), "2.1.0");
+    assert_eq!(locked_version("npm:@scope/foo@~2.1.0", "2.1.9"), "2.1.9");
+}
+
+#[test]
+fn alias_with_a_dist_tag_accepts_any_locked_version() {
+    assert_eq!(
+        package_query("x", "npm:foo@latest", Some("9.9.9"))
+            .unwrap()
+            .version
+            .as_deref(),
+        Some("9.9.9")
+    );
+}
+
+#[test]
+fn stale_locked_version_below_an_open_ended_range_is_ignored() {
+    assert_eq!(
+        package_query("x", ">=1.0.0", Some("0.5.0"))
+            .unwrap()
+            .version,
+        Some("1.0.0".into())
+    );
+}

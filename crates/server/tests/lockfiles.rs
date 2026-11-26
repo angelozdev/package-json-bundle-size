@@ -69,6 +69,23 @@ async fn falls_back_to_range_minimum_when_lockfile_lacks_dependency() {
 }
 
 #[tokio::test]
+async fn lockfile_version_outside_the_range_is_ignored() {
+    let api = FakeApi::with_sizes(&[("lodash@4.17.21", 1000)]).await;
+    let project = TestProject::new();
+    let pkg = project.write("package.json", LODASH_DEPENDENCY);
+    project.write(
+        "package-lock.json",
+        &package_lock(&[("node_modules/lodash", "3.10.1")]),
+    );
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+
+    server.wait_for_hints(&pkg, 1).await;
+    assert_eq!(api.requested().await, vec!["lodash@4.17.21"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn monorepo_package_uses_root_lockfile() {
     let api = FakeApi::with_sizes(&[("lodash@3.10.1", 1000)]).await;
     let project = TestProject::new();
@@ -128,7 +145,7 @@ async fn without_a_workspace_root_only_the_package_directory_is_searched() {
     let api = FakeApi::with_sizes(&[("lodash@4.17.21", 1000), ("lodash@3.10.1", 2000)]).await;
     let project = TestProject::new();
     let without_own_lockfile = project.write("packages/foo/package.json", LODASH_DEPENDENCY);
-    let with_own_lockfile = project.write("packages/bar/package.json", LODASH_DEPENDENCY);
+    let with_own_lockfile = project.write("packages/bar/package.json", OLD_LODASH_DEPENDENCY);
     project.write(
         "package-lock.json",
         &package_lock(&[("node_modules/lodash", "4.18.1")]),
