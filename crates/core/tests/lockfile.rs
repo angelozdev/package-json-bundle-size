@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bundle_size_core::LockedVersions;
+use bundle_size_core::{LockedVersions, package_query};
 use tempfile::TempDir;
 
 fn fixture(relative: &str) -> PathBuf {
@@ -761,19 +761,103 @@ fn pnpm_v5_importers_resolve_per_importer() {
     assert_eq!(foo.version_of("bar", "workspace:*"), None);
 }
 
+fn pnpm_v5_lockfile(dependencies: &[(&str, &str)]) -> String {
+    let mut lockfile = String::from("lockfileVersion: 5.4\n\nimporters:\n  .:\n    specifiers:\n");
+    for (name, _) in dependencies {
+        writeln!(lockfile, "      '{name}': '*'").unwrap();
+    }
+    lockfile.push_str("    dependencies:\n");
+    for (name, locked) in dependencies {
+        writeln!(lockfile, "      '{name}': '{locked}'").unwrap();
+    }
+    lockfile
+}
+
 #[test]
-fn pnpm_plain_version_drops_the_peer_suffix_and_the_alias_target() {
+fn pnpm_v5_plain_version_drops_the_peer_suffix_and_the_path() {
+    let version = |locked: &str| pnpm_version(&pnpm_v5_lockfile(&[("dep", locked)]), "dep");
+    assert_eq!(version("4.17.21").as_deref(), Some("4.17.21"));
+    assert_eq!(version("1.0.0-beta.1").as_deref(), Some("1.0.0-beta.1"));
+    assert_eq!(version("18.2.0_react@18.2.0").as_deref(), Some("18.2.0"));
+    assert_eq!(
+        version("7.22.0_@babel+core@7.22.5").as_deref(),
+        Some("7.22.0")
+    );
+    assert_eq!(
+        version("1.0.0_peer@9.9.9+other@8.8.8").as_deref(),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        version("1.0.0-beta.1_peer@9.9.9").as_deref(),
+        Some("1.0.0-beta.1")
+    );
+    assert_eq!(version("/is-odd/3.0.1").as_deref(), Some("3.0.1"));
+    assert_eq!(version("/@scope/real/1.2.3").as_deref(), Some("1.2.3"));
+    assert_eq!(
+        version("/@scope/real/1.2.3_react@18.2.0").as_deref(),
+        Some("1.2.3")
+    );
+    assert_eq!(version("/real_name/1.2.3").as_deref(), Some("1.2.3"));
+    assert_eq!(
+        version("/@scope/real_name/1.2.3_peer@1.0.0").as_deref(),
+        Some("1.2.3")
+    );
+    assert_eq!(version("link:../foo"), None);
+    assert_eq!(version("link:../foo_bar"), None);
+    assert_eq!(version("file:../foo.tgz"), None);
+}
+
+#[test]
+fn pnpm_v5_dependencies_are_queried_at_their_installed_version() {
+    let dependencies = [
+        ("@babel/preset-env", "^7.22.0", "7.22.0_@babel+core@7.22.5"),
+        ("wild", "*", "1.0.0_peer@9.9.9"),
+        ("tagged", "latest", "2.0.0_peer@9.9.9+other@8.8.8"),
+        ("lib", "^3.0.0", "3.0.0_@babel+core@7.0.0"),
+        ("left-pad", "npm:is-odd@^3.0.0", "/is-odd/3.0.1"),
+    ];
+    let lockfile = pnpm_v5_lockfile(
+        &dependencies
+            .iter()
+            .map(|&(name, _, locked)| (name, locked))
+            .collect::<Vec<_>>(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "pnpm-lock.yaml", &lockfile);
+    let locked = load_in(&dir, "package.json").unwrap();
+    let queries: Vec<String> = dependencies
+        .iter()
+        .map(|&(name, spec, _)| {
+            package_query(name, spec, locked.version_of(name, spec).as_deref())
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        queries,
+        [
+            "@babel/preset-env@7.22.0",
+            "wild@1.0.0",
+            "tagged@2.0.0",
+            "lib@3.0.0",
+            "is-odd@3.0.1"
+        ]
+    );
+}
+
+#[test]
+fn pnpm_map_entries_keep_the_v6_normalization() {
     let version = |locked: &str| {
         pnpm_version(
-            &pnpm_lockfile(&format!("    dependencies:\n      dep: '{locked}'\n")),
+            &pnpm_lockfile(&format!(
+                "    dependencies:\n      dep:\n        specifier: '*'\n        version: '{locked}'\n"
+            )),
             "dep",
         )
     };
-    assert_eq!(version("1.2.3").as_deref(), Some("1.2.3"));
     assert_eq!(version("18.2.0(react@18.2.0)").as_deref(), Some("18.2.0"));
     assert_eq!(version("@scope/real@1.2.3").as_deref(), Some("1.2.3"));
-    assert_eq!(version("link:../foo"), None);
-    assert_eq!(version("file:../foo.tgz"), None);
+    assert_eq!(version("@scope/real_name@1.2.3").as_deref(), Some("1.2.3"));
 }
 
 #[test]

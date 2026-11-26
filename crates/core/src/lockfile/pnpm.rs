@@ -76,6 +76,13 @@ struct Importer {
 /// the `specifier` it resolved from and the `version`; lockfileVersion 5
 /// (pnpm 6 and 7) records the version alone and lists the specifiers in a
 /// separate section. The specifier is not needed here.
+///
+/// The two shapes also differ in how the version is written, so each has its
+/// own normalization: the plain string is always lockfileVersion 5 syntax (see
+/// [`installed_version_v5`]) and the map is the newer one (see
+/// [`installed_version`]). The experimental `5.x-inlineSpecifiers` format is
+/// the exception: it records maps with lockfileVersion 5 version syntax, which
+/// is not specially handled.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Resolution {
@@ -84,10 +91,10 @@ enum Resolution {
 }
 
 impl Resolution {
-    fn locked(&self) -> Option<&str> {
+    fn installed_version(&self) -> Option<String> {
         match self {
-            Resolution::Version(version) => Some(version),
-            Resolution::Detailed { version } => version.as_deref(),
+            Resolution::Version(locked) => installed_version_v5(locked),
+            Resolution::Detailed { version } => installed_version(version.as_deref()?),
         }
     }
 }
@@ -127,7 +134,7 @@ impl VersionSource for PnpmLockfile {
         ]
         .into_iter()
         .find_map(|dependencies| dependencies.get(name))?;
-        installed_version(resolution.locked()?)
+        resolution.installed_version()
     }
 }
 
@@ -138,15 +145,43 @@ fn installed_version(locked: &str) -> Option<String> {
     let without_peers = locked
         .split_once('(')
         .map_or(locked, |(version, _)| version);
-    if LOCAL_PREFIXES
-        .iter()
-        .any(|prefix| without_peers.starts_with(prefix))
-    {
+    if is_local(without_peers) {
         return None;
     }
     let version = match without_peers.rsplit_once('@') {
         Some((name, version)) if !name.is_empty() => version,
         _ => without_peers,
     };
+    non_empty(version)
+}
+
+/// The registry version in the plain-string value of a lockfileVersion 5
+/// lockfile. pnpm 6 and 7 write it as `1.2.3`; with peer dependencies, as
+/// `1.2.3_react@18.2.0`, where several peers are joined with `+` and the `/` of
+/// a scoped peer is written `+` too (`7.22.0_@babel+core@7.22.5`); and for an
+/// alias, as the dependency path of the real package, `/is-odd/3.0.1` or
+/// `/@scope/real/1.2.3`, with the same peer suffix after the version. A semver
+/// version never contains `_`, so everything from the first `_` after the last
+/// `/` is dropped. `None` for a local `link:` or `file:` dependency.
+fn installed_version_v5(locked: &str) -> Option<String> {
+    if is_local(locked) {
+        return None;
+    }
+    let after_path = locked
+        .rsplit_once('/')
+        .map_or(locked, |(_, version)| version);
+    let version = after_path
+        .split_once('_')
+        .map_or(after_path, |(version, _)| version);
+    non_empty(version)
+}
+
+fn is_local(locked: &str) -> bool {
+    LOCAL_PREFIXES
+        .iter()
+        .any(|prefix| locked.starts_with(prefix))
+}
+
+fn non_empty(version: &str) -> Option<String> {
     (!version.is_empty()).then(|| version.to_owned())
 }
