@@ -176,7 +176,7 @@ mod tests {
     const TEXT_ASKING_A_2: &str = r#"{"dependencies": {"a": "2.0.0"}}"#;
 
     fn package_json() -> Uri {
-        Uri::from_file_path("/project/package.json").unwrap()
+        Uri::from_file_path(std::env::temp_dir().join("project").join("package.json")).unwrap()
     }
 
     fn query_for_a(version: &str) -> PackageQuery {
