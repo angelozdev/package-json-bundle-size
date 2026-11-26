@@ -71,6 +71,7 @@ dependencies = [
  "node-semver",
  "proptest",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

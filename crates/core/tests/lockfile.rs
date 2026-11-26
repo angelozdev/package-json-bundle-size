@@ -1,0 +1,277 @@
+//! Which version a lockfile pins for a dependency of a package.json, and which
+//! lockfile that is.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test code: a failed assumption should abort the test"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use bundle_size_core::LockedVersions;
+use tempfile::TempDir;
+
+fn fixture(relative: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(relative)
+}
+
+fn write(root: &Path, relative: &str, contents: &str) -> PathBuf {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, contents).unwrap();
+    path
+}
+
+fn npm_lockfile(packages: &[(&str, &str)]) -> String {
+    let entries: Vec<String> = packages
+        .iter()
+        .map(|(key, version)| format!("\"{key}\": {{ \"version\": \"{version}\" }}"))
+        .collect();
+    format!(
+        "{{ \"lockfileVersion\": 3, \"packages\": {{ \"\": {{}}, {} }} }}",
+        entries.join(", ")
+    )
+}
+
+fn load_in(root: &TempDir, package_json: &str) -> Option<LockedVersions> {
+    let package_json = root.path().join(package_json);
+    LockedVersions::load(&package_json, &[root.path().to_path_buf()]).unwrap()
+}
+
+#[test]
+fn npm_root_dependency_uses_locked_version() {
+    let locked = LockedVersions::load(&fixture("npm/package.json"), &[fixture("npm")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        locked.version_of("lodash", "^4.17.21").as_deref(),
+        Some("4.18.1")
+    );
+    assert_eq!(locked.version_of("not-there", "^1.0.0"), None);
+}
+
+#[test]
+fn npm_workspace_package_prefers_its_nested_install_then_hoisted() {
+    let foo = LockedVersions::load(&fixture("npm/packages/foo/package.json"), &[fixture("npm")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        foo.version_of("lodash", "^3.10.1").as_deref(),
+        Some("3.10.1")
+    );
+    let bar = LockedVersions::load(&fixture("npm/packages/bar/package.json"), &[fixture("npm")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        bar.version_of("is-number", "^6.0.0").as_deref(),
+        Some("6.0.0")
+    );
+    assert_eq!(bar.version_of("foo", "*"), None);
+}
+
+#[test]
+fn lockfile_above_workspace_root_is_ignored() {
+    let foo = fixture("npm/packages/foo");
+    assert!(
+        LockedVersions::load(&foo.join("package.json"), std::slice::from_ref(&foo))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        LockedVersions::load(&foo.join("package.json"), &[])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn corrupt_lockfile_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "package-lock.json", "{");
+    assert!(
+        LockedVersions::load(
+            &dir.path().join("package.json"),
+            &[dir.path().to_path_buf()]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn lockfile_error_names_the_file_and_the_problem() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile = write(dir.path(), "package-lock.json", "{");
+    let error = LockedVersions::load(
+        &dir.path().join("package.json"),
+        &[dir.path().to_path_buf()],
+    )
+    .unwrap_err();
+    assert_eq!(error.path, lockfile);
+    assert!(!error.message.is_empty());
+    assert_eq!(
+        error.to_string(),
+        format!("{}: {}", lockfile.display(), error.message)
+    );
+}
+
+#[test]
+fn deep_workspace_package_falls_back_through_every_ancestor_node_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        &npm_lockfile(&[
+            ("node_modules/hoisted", "1.0.0"),
+            ("a/node_modules/middle", "2.0.0"),
+            ("a/b/node_modules/nested", "3.0.0"),
+            ("node_modules/shadowed", "1.0.0"),
+            ("a/node_modules/shadowed", "2.0.0"),
+            ("a/b/node_modules/shadowed", "3.0.0"),
+        ]),
+    );
+    let locked = load_in(&dir, "a/b/package.json").unwrap();
+    let version = |name| locked.version_of(name, "*");
+    assert_eq!(version("nested").as_deref(), Some("3.0.0"));
+    assert_eq!(version("middle").as_deref(), Some("2.0.0"));
+    assert_eq!(version("hoisted").as_deref(), Some("1.0.0"));
+    assert_eq!(version("shadowed").as_deref(), Some("3.0.0"));
+    assert_eq!(version("missing"), None);
+}
+
+#[test]
+fn root_package_only_looks_in_the_root_node_modules() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        &npm_lockfile(&[
+            ("node_modules/hoisted", "1.0.0"),
+            ("a/node_modules/nested", "2.0.0"),
+        ]),
+    );
+    let locked = load_in(&dir, "package.json").unwrap();
+    assert_eq!(locked.version_of("hoisted", "*").as_deref(), Some("1.0.0"));
+    assert_eq!(locked.version_of("nested", "*"), None);
+}
+
+#[test]
+fn npm_alias_is_looked_up_by_its_alias_name() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 3, "packages": {
+            "": {},
+            "node_modules/left-pad": { "name": "is-odd", "version": "3.0.1" }
+        } }"#,
+    );
+    let locked = load_in(&dir, "package.json").unwrap();
+    assert_eq!(
+        locked
+            .version_of("left-pad", "npm:is-odd@^3.0.0")
+            .as_deref(),
+        Some("3.0.1")
+    );
+}
+
+#[test]
+fn linked_entry_has_no_version_even_if_a_hoisted_copy_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 3, "packages": {
+            "": {},
+            "node_modules/shared": { "version": "1.0.0" },
+            "a/node_modules/shared": { "resolved": "libs/shared", "link": true, "version": "9.9.9" }
+        } }"#,
+    );
+    let locked = load_in(&dir, "a/package.json").unwrap();
+    assert_eq!(locked.version_of("shared", "*"), None);
+}
+
+#[test]
+fn entry_without_a_version_resolves_to_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 3, "packages": { "": {}, "node_modules/odd": {} } }"#,
+    );
+    let locked = load_in(&dir, "package.json").unwrap();
+    assert_eq!(locked.version_of("odd", "*"), None);
+}
+
+#[test]
+fn lockfile_version_1_without_packages_resolves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 1, "dependencies": { "lodash": { "version": "4.17.21" } } }"#,
+    );
+    let locked = load_in(&dir, "package.json").unwrap();
+    assert_eq!(locked.version_of("lodash", "^4.0.0"), None);
+}
+
+#[test]
+fn nearest_lockfile_wins_and_its_directory_defines_the_importer() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        &npm_lockfile(&[("node_modules/lodash", "1.0.0")]),
+    );
+    write(
+        dir.path(),
+        "a/package-lock.json",
+        &npm_lockfile(&[
+            ("node_modules/lodash", "2.0.0"),
+            ("b/node_modules/lodash", "3.0.0"),
+        ]),
+    );
+    let locked = load_in(&dir, "a/b/package.json").unwrap();
+    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("3.0.0"));
+}
+
+#[test]
+fn lockfile_next_to_a_package_outside_any_workspace_root_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        &npm_lockfile(&[("node_modules/lodash", "4.18.1")]),
+    );
+    let locked = LockedVersions::load(&dir.path().join("package.json"), &[])
+        .unwrap()
+        .unwrap();
+    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("4.18.1"));
+}
+
+#[test]
+fn the_longest_workspace_root_containing_the_package_bounds_the_search() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        &npm_lockfile(&[("node_modules/lodash", "4.18.1")]),
+    );
+    let package_json = dir.path().join("packages/foo/package.json");
+    let outer = dir.path().to_path_buf();
+    let inner = dir.path().join("packages/foo");
+    let unrelated = dir.path().join("elsewhere");
+
+    let wide = LockedVersions::load(&package_json, &[outer.clone(), unrelated.clone()]).unwrap();
+    assert!(wide.is_some());
+    let narrow = LockedVersions::load(&package_json, &[unrelated, outer, inner]).unwrap();
+    assert!(narrow.is_none());
+}
+
+#[test]
+fn directory_without_any_lockfile_has_none() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(load_in(&dir, "package.json").is_none());
+}
