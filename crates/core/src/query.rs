@@ -32,7 +32,8 @@ const ARCHIVE_SUFFIXES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 /// For an `npm:real-name@range` alias the query is for the real package. The
 /// version is the locked one when known, otherwise the minimum the range
 /// allows; dist-tags (`latest`, `next`) and wildcards ask for the latest. An
-/// alias without a package name (`npm:`) yields `None`.
+/// alias without a package name (`npm:`, `npm:@1.0.0`) or with a scope but no
+/// package name (`npm:@scope`, `npm:@latest`) yields `None`.
 ///
 /// # Examples
 ///

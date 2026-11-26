@@ -121,6 +121,14 @@ fn alias_without_a_package_name_is_skipped() {
 }
 
 #[test]
+fn alias_with_a_bare_scope_is_skipped() {
+    for spec in ["npm:@foo", "npm:@latest"] {
+        assert_eq!(package_query("x", spec, None), None, "{spec}");
+        assert_eq!(package_query("x", spec, Some("1.0.0")), None, "{spec}");
+    }
+}
+
+#[test]
 fn dist_tags_and_wildcards_query_latest() {
     for spec in ["latest", "next", "*", "", "x"] {
         assert_eq!(
