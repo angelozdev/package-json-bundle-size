@@ -4,7 +4,7 @@ Bundlephobia sizes, inline in `package.json`.
 
 A [Zed](https://zed.dev) extension that shows the minified + gzipped size of each dependency as an inlay hint at the end of its line, so you see what a dependency costs without leaving the editor.
 
-<!-- SCREENSHOT PLACEHOLDER: replace this line with a screenshot of the hints in a package.json, for example ![Bundle size hints next to each dependency](docs/screenshot.png) -->
+<!-- SCREENSHOT PLACEHOLDER: replace this line with a screenshot of the hints in a package.json, for example ![Bundle size hints next to each dependency](assets/screenshot.png) -->
 
 ## Requires inlay hints enabled
 
@@ -142,8 +142,6 @@ To try your changes in Zed, install the server and the extension as a dev extens
 1. `cargo install --path crates/server --locked` puts the server on your `PATH`.
 2. In Zed, run `zed: install dev extension` and select the `extension` directory. Zed builds it for `wasm32-wasip2` (installed automatically when Rust comes from rustup).
 3. Open a `package.json` with inlay hints enabled. If nothing appears, check `dev: open language server logs`.
-
-Maintainers: the release steps are in [docs/PUBLISHING.md](docs/PUBLISHING.md).
 
 ## License
 
