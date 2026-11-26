@@ -10,13 +10,24 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use bundle_size_core::{LockedVersions, package_query};
+use bundle_size_core::{Locked, LockedVersions, package_query};
 use tempfile::TempDir;
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(relative)
+}
+
+fn pinned(version: &str) -> Locked {
+    Locked::Version(version.to_owned())
+}
+
+fn registry_version(locked: Locked) -> Option<String> {
+    match locked {
+        Locked::Version(version) => Some(version),
+        Locked::Local | Locked::Missing => None,
+    }
 }
 
 fn write(root: &Path, relative: &str, contents: &str) -> PathBuf {
@@ -47,11 +58,8 @@ fn npm_root_dependency_uses_locked_version() {
     let locked = LockedVersions::load(&fixture("npm/package.json"), &[fixture("npm")])
         .unwrap()
         .unwrap();
-    assert_eq!(
-        locked.version_of("lodash", "^4.17.21").as_deref(),
-        Some("4.18.1")
-    );
-    assert_eq!(locked.version_of("not-there", "^1.0.0"), None);
+    assert_eq!(locked.version_of("lodash", "^4.17.21"), pinned("4.18.1"));
+    assert_eq!(locked.version_of("not-there", "^1.0.0"), Locked::Missing);
 }
 
 #[test]
@@ -59,18 +67,12 @@ fn npm_workspace_package_prefers_its_nested_install_then_hoisted() {
     let foo = LockedVersions::load(&fixture("npm/packages/foo/package.json"), &[fixture("npm")])
         .unwrap()
         .unwrap();
-    assert_eq!(
-        foo.version_of("lodash", "^3.10.1").as_deref(),
-        Some("3.10.1")
-    );
+    assert_eq!(foo.version_of("lodash", "^3.10.1"), pinned("3.10.1"));
     let bar = LockedVersions::load(&fixture("npm/packages/bar/package.json"), &[fixture("npm")])
         .unwrap()
         .unwrap();
-    assert_eq!(
-        bar.version_of("is-number", "^6.0.0").as_deref(),
-        Some("6.0.0")
-    );
-    assert_eq!(bar.version_of("foo", "*"), None);
+    assert_eq!(bar.version_of("is-number", "^6.0.0"), pinned("6.0.0"));
+    assert_eq!(bar.version_of("foo", "*"), Locked::Local);
 }
 
 #[test]
@@ -135,11 +137,11 @@ fn deep_workspace_package_falls_back_through_every_ancestor_node_modules() {
     );
     let locked = load_in(&dir, "a/b/package.json").unwrap();
     let version = |name| locked.version_of(name, "*");
-    assert_eq!(version("nested").as_deref(), Some("3.0.0"));
-    assert_eq!(version("middle").as_deref(), Some("2.0.0"));
-    assert_eq!(version("hoisted").as_deref(), Some("1.0.0"));
-    assert_eq!(version("shadowed").as_deref(), Some("3.0.0"));
-    assert_eq!(version("missing"), None);
+    assert_eq!(version("nested"), pinned("3.0.0"));
+    assert_eq!(version("middle"), pinned("2.0.0"));
+    assert_eq!(version("hoisted"), pinned("1.0.0"));
+    assert_eq!(version("shadowed"), pinned("3.0.0"));
+    assert_eq!(version("missing"), Locked::Missing);
 }
 
 #[test]
@@ -154,8 +156,8 @@ fn root_package_only_looks_in_the_root_node_modules() {
         ]),
     );
     let locked = load_in(&dir, "package.json").unwrap();
-    assert_eq!(locked.version_of("hoisted", "*").as_deref(), Some("1.0.0"));
-    assert_eq!(locked.version_of("nested", "*"), None);
+    assert_eq!(locked.version_of("hoisted", "*"), pinned("1.0.0"));
+    assert_eq!(locked.version_of("nested", "*"), Locked::Missing);
 }
 
 #[test]
@@ -171,15 +173,13 @@ fn npm_alias_is_looked_up_by_its_alias_name() {
     );
     let locked = load_in(&dir, "package.json").unwrap();
     assert_eq!(
-        locked
-            .version_of("left-pad", "npm:is-odd@^3.0.0")
-            .as_deref(),
-        Some("3.0.1")
+        locked.version_of("left-pad", "npm:is-odd@^3.0.0"),
+        pinned("3.0.1")
     );
 }
 
 #[test]
-fn linked_entry_has_no_version_even_if_a_hoisted_copy_exists() {
+fn npm_link_hides_a_hoisted_copy_of_the_same_name() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -191,7 +191,7 @@ fn linked_entry_has_no_version_even_if_a_hoisted_copy_exists() {
         } }"#,
     );
     let locked = load_in(&dir, "a/package.json").unwrap();
-    assert_eq!(locked.version_of("shared", "*"), None);
+    assert_eq!(locked.version_of("shared", "*"), Locked::Local);
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn entry_without_a_version_resolves_to_nothing() {
         r#"{ "lockfileVersion": 3, "packages": { "": {}, "node_modules/odd": {} } }"#,
     );
     let locked = load_in(&dir, "package.json").unwrap();
-    assert_eq!(locked.version_of("odd", "*"), None);
+    assert_eq!(locked.version_of("odd", "*"), Locked::Missing);
 }
 
 #[test]
@@ -215,7 +215,7 @@ fn lockfile_version_1_without_packages_resolves_nothing() {
         r#"{ "lockfileVersion": 1, "dependencies": { "lodash": { "version": "4.17.21" } } }"#,
     );
     let locked = load_in(&dir, "package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "^4.0.0"), None);
+    assert_eq!(locked.version_of("lodash", "^4.0.0"), Locked::Missing);
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn nearest_lockfile_wins_and_its_directory_defines_the_importer() {
         ]),
     );
     let locked = load_in(&dir, "a/b/package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("3.0.0"));
+    assert_eq!(locked.version_of("lodash", "*"), pinned("3.0.0"));
 }
 
 #[test]
@@ -249,7 +249,7 @@ fn lockfile_next_to_a_package_outside_any_workspace_root_is_found() {
     let locked = LockedVersions::load(&dir.path().join("package.json"), &[])
         .unwrap()
         .unwrap();
-    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("4.18.1"));
+    assert_eq!(locked.version_of("lodash", "*"), pinned("4.18.1"));
 }
 
 #[test]
@@ -299,7 +299,7 @@ fn pnpm_lockfile(importer_sections: &str) -> String {
     format!("lockfileVersion: '9.0'\n\nimporters:\n  .:\n{importer_sections}")
 }
 
-fn pnpm_version(lockfile: &str, name: &str) -> Option<String> {
+fn pnpm_version(lockfile: &str, name: &str) -> Locked {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "pnpm-lock.yaml", lockfile);
     load_in(&dir, "package.json").unwrap().version_of(name, "*")
@@ -310,10 +310,7 @@ fn pnpm_versions_per_importer() {
     let root = LockedVersions::load(&fixture("pnpm/package.json"), &[fixture("pnpm")])
         .unwrap()
         .unwrap();
-    assert_eq!(
-        root.version_of("lodash", "^4.17.21").as_deref(),
-        Some("4.18.1")
-    );
+    assert_eq!(root.version_of("lodash", "^4.17.21"), pinned("4.18.1"));
     let foo = LockedVersions::load(
         &fixture("pnpm/packages/foo/package.json"),
         &[fixture("pnpm")],
@@ -328,11 +325,7 @@ fn pnpm_versions_per_importer() {
         ("typescript", "~5.4.0", "5.4.5"),
         ("is-even", "^1.0.0", "1.0.0"),
     ] {
-        assert_eq!(
-            foo.version_of(name, spec).as_deref(),
-            Some(version),
-            "{name}"
-        );
+        assert_eq!(foo.version_of(name, spec), pinned(version), "{name}");
     }
     let bar = LockedVersions::load(
         &fixture("pnpm/packages/bar/package.json"),
@@ -340,11 +333,8 @@ fn pnpm_versions_per_importer() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(bar.version_of("foo", "workspace:*"), None);
-    assert_eq!(
-        bar.version_of("is-number", "^6.0.0").as_deref(),
-        Some("6.0.0")
-    );
+    assert_eq!(bar.version_of("foo", "workspace:*"), Locked::Local);
+    assert_eq!(bar.version_of("is-number", "^6.0.0"), pinned("6.0.0"));
 }
 
 #[test]
@@ -352,7 +342,7 @@ fn pnpm_importer_without_the_dependency_resolves_nothing() {
     let root = LockedVersions::load(&fixture("pnpm/package.json"), &[fixture("pnpm")])
         .unwrap()
         .unwrap();
-    assert_eq!(root.version_of("react", "18.2.0"), None);
+    assert_eq!(root.version_of("react", "18.2.0"), Locked::Missing);
     let unlisted = tempfile::tempdir().unwrap();
     write(
         unlisted.path(),
@@ -362,7 +352,7 @@ fn pnpm_importer_without_the_dependency_resolves_nothing() {
         ),
     );
     let locked = load_in(&unlisted, "packages/unlisted/package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "^4.0.0"), None);
+    assert_eq!(locked.version_of("lodash", "^4.0.0"), Locked::Missing);
 }
 
 #[test]
@@ -370,10 +360,10 @@ fn pnpm_looks_in_dependencies_then_dev_then_optional() {
     let lockfile = pnpm_lockfile(
         "    optionalDependencies:\n      a:\n        specifier: '*'\n        version: 3.0.0\n      b:\n        specifier: '*'\n        version: 3.0.0\n      c:\n        specifier: '*'\n        version: 3.0.0\n    devDependencies:\n      a:\n        specifier: '*'\n        version: 2.0.0\n      b:\n        specifier: '*'\n        version: 2.0.0\n    dependencies:\n      a:\n        specifier: '*'\n        version: 1.0.0\n",
     );
-    assert_eq!(pnpm_version(&lockfile, "a").as_deref(), Some("1.0.0"));
-    assert_eq!(pnpm_version(&lockfile, "b").as_deref(), Some("2.0.0"));
-    assert_eq!(pnpm_version(&lockfile, "c").as_deref(), Some("3.0.0"));
-    assert_eq!(pnpm_version(&lockfile, "d"), None);
+    assert_eq!(pnpm_version(&lockfile, "a"), pinned("1.0.0"));
+    assert_eq!(pnpm_version(&lockfile, "b"), pinned("2.0.0"));
+    assert_eq!(pnpm_version(&lockfile, "c"), pinned("3.0.0"));
+    assert_eq!(pnpm_version(&lockfile, "d"), Locked::Missing);
 }
 
 #[test]
@@ -386,18 +376,18 @@ fn pnpm_version_drops_the_peer_suffix_and_the_alias_target() {
             "dep",
         )
     };
-    assert_eq!(version("18.2.0(react@18.2.0)").as_deref(), Some("18.2.0"));
-    assert_eq!(version("is-odd@3.0.1").as_deref(), Some("3.0.1"));
-    assert_eq!(version("@scope/real@1.2.3").as_deref(), Some("1.2.3"));
+    assert_eq!(version("18.2.0(react@18.2.0)"), pinned("18.2.0"));
+    assert_eq!(version("is-odd@3.0.1"), pinned("3.0.1"));
+    assert_eq!(version("@scope/real@1.2.3"), pinned("1.2.3"));
     assert_eq!(
-        version("@scope/real@1.2.3(react@18.2.0)(@types/react@18.0.0)").as_deref(),
-        Some("1.2.3")
+        version("@scope/real@1.2.3(react@18.2.0)(@types/react@18.0.0)"),
+        pinned("1.2.3")
     );
-    assert_eq!(version("1.0.0-beta.1").as_deref(), Some("1.0.0-beta.1"));
+    assert_eq!(version("1.0.0-beta.1"), pinned("1.0.0-beta.1"));
 }
 
 #[test]
-fn pnpm_link_and_file_versions_resolve_to_nothing() {
+fn pnpm_link_and_file_versions_are_local() {
     for locked in [
         "link:../foo",
         "file:../foo.tgz",
@@ -406,7 +396,7 @@ fn pnpm_link_and_file_versions_resolve_to_nothing() {
         let lockfile = pnpm_lockfile(&format!(
             "    dependencies:\n      dep:\n        specifier: '*'\n        version: {locked}\n"
         ));
-        assert_eq!(pnpm_version(&lockfile, "dep"), None, "{locked}");
+        assert_eq!(pnpm_version(&lockfile, "dep"), Locked::Local, "{locked}");
     }
 }
 
@@ -415,7 +405,7 @@ fn pnpm_link_in_dependencies_hides_the_same_name_further_down() {
     let lockfile = pnpm_lockfile(
         "    dependencies:\n      dep:\n        specifier: workspace:*\n        version: link:../dep\n    devDependencies:\n      dep:\n        specifier: '*'\n        version: 1.0.0\n",
     );
-    assert_eq!(pnpm_version(&lockfile, "dep"), None);
+    assert_eq!(pnpm_version(&lockfile, "dep"), Locked::Local);
 }
 
 #[test]
@@ -427,10 +417,10 @@ fn pnpm_single_project_lockfile_without_importers_serves_the_root() {
         "lockfileVersion: '6.0'\n\ndependencies:\n  lodash:\n    specifier: ^4.17.21\n    version: 4.17.21\n\ndevDependencies:\n  typescript:\n    specifier: ~5.4.0\n    version: 5.4.5\n\npackages:\n\n  /lodash@4.17.21:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
     );
     let root = load_in(&dir, "package.json").unwrap();
-    assert_eq!(root.version_of("lodash", "*").as_deref(), Some("4.17.21"));
-    assert_eq!(root.version_of("typescript", "*").as_deref(), Some("5.4.5"));
+    assert_eq!(root.version_of("lodash", "*"), pinned("4.17.21"));
+    assert_eq!(root.version_of("typescript", "*"), pinned("5.4.5"));
     let nested = load_in(&dir, "packages/foo/package.json").unwrap();
-    assert_eq!(nested.version_of("lodash", "*"), None);
+    assert_eq!(nested.version_of("lodash", "*"), Locked::Missing);
 }
 
 #[test]
@@ -438,7 +428,7 @@ fn pnpm_lockfile_without_dependency_sections_resolves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     let locked = load_in(&dir, "package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "*"), None);
+    assert_eq!(locked.version_of("lodash", "*"), Locked::Missing);
 }
 
 #[test]
@@ -473,7 +463,7 @@ fn package_lock_wins_over_pnpm_lock_in_the_same_directory() {
         ),
     );
     let locked = load_in(&dir, "package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("1.0.0"));
+    assert_eq!(locked.version_of("lodash", "*"), pinned("1.0.0"));
 }
 
 #[test]
@@ -492,7 +482,7 @@ fn pnpm_lock_in_a_nearer_directory_wins_over_package_lock_above() {
         ),
     );
     let locked = load_in(&dir, "a/package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("2.0.0"));
+    assert_eq!(locked.version_of("lodash", "*"), pinned("2.0.0"));
 }
 
 #[test]
@@ -508,7 +498,7 @@ fn large_pnpm_lockfile_is_read() {
         )
         .unwrap();
     }
-    assert_eq!(pnpm_version(&lockfile, "target").as_deref(), Some("1.2.3"));
+    assert_eq!(pnpm_version(&lockfile, "target"), pinned("1.2.3"));
 }
 
 #[test]
@@ -519,8 +509,8 @@ fn yarn_v1_and_berry_versions() {
             .unwrap()
             .unwrap();
         assert_eq!(
-            root.version_of("lodash", "^4.17.21").as_deref(),
-            Some("4.18.1"),
+            root.version_of("lodash", "^4.17.21"),
+            pinned("4.18.1"),
             "{dir}"
         );
         let foo = LockedVersions::load(
@@ -530,18 +520,18 @@ fn yarn_v1_and_berry_versions() {
         .unwrap()
         .unwrap();
         assert_eq!(
-            foo.version_of("lodash", "^3.10.1").as_deref(),
-            Some("3.10.1"),
+            foo.version_of("lodash", "^3.10.1"),
+            pinned("3.10.1"),
             "{dir}"
         );
         assert_eq!(
-            foo.version_of("left-pad", "npm:is-odd@^3.0.0").as_deref(),
-            Some("3.0.1"),
+            foo.version_of("left-pad", "npm:is-odd@^3.0.0"),
+            pinned("3.0.1"),
             "{dir}"
         );
         assert_eq!(
-            foo.version_of("react-dom", "18.2.0").as_deref(),
-            Some("18.2.0"),
+            foo.version_of("react-dom", "18.2.0"),
+            pinned("18.2.0"),
             "{dir}"
         );
     }
@@ -558,13 +548,13 @@ fn yarn_versions_do_not_depend_on_the_importer() {
         .unwrap()
         .unwrap();
         assert_eq!(
-            bar.version_of("is-number", "^6.0.0").as_deref(),
-            Some("6.0.0"),
+            bar.version_of("is-number", "^6.0.0"),
+            pinned("6.0.0"),
             "{dir}"
         );
         assert_eq!(
-            bar.version_of("lodash", "^4.17.0").as_deref(),
-            Some("4.18.1"),
+            bar.version_of("lodash", "^4.17.0"),
+            pinned("4.18.1"),
             "{dir}"
         );
         let foo = LockedVersions::load(
@@ -574,8 +564,8 @@ fn yarn_versions_do_not_depend_on_the_importer() {
         .unwrap()
         .unwrap();
         assert_eq!(
-            foo.version_of("@types/node", "^20.0.0").as_deref(),
-            Some("20.19.43"),
+            foo.version_of("@types/node", "^20.0.0"),
+            pinned("20.19.43"),
             "{dir}"
         );
     }
@@ -588,21 +578,37 @@ fn yarn_needs_a_descriptor_for_the_exact_name_and_spec() {
         let root = LockedVersions::load(&fixture(&format!("{dir}/package.json")), &roots)
             .unwrap()
             .unwrap();
-        assert_eq!(root.version_of("lodash", "^4.0.0"), None, "{dir}");
-        assert_eq!(root.version_of("lodash", "^4.17"), None, "{dir}");
-        assert_eq!(root.version_of("is-even", "^1.0.0"), None, "{dir}");
-        assert_eq!(root.version_of("react", "^18.2.0"), None, "{dir}");
-        assert_eq!(root.version_of("is-number", "^3.10.1"), None, "{dir}");
+        assert_eq!(
+            root.version_of("lodash", "^4.0.0"),
+            Locked::Missing,
+            "{dir}"
+        );
+        assert_eq!(root.version_of("lodash", "^4.17"), Locked::Missing, "{dir}");
+        assert_eq!(
+            root.version_of("is-even", "^1.0.0"),
+            Locked::Missing,
+            "{dir}"
+        );
+        assert_eq!(
+            root.version_of("react", "^18.2.0"),
+            Locked::Missing,
+            "{dir}"
+        );
+        assert_eq!(
+            root.version_of("is-number", "^3.10.1"),
+            Locked::Missing,
+            "{dir}"
+        );
     }
 }
 
 #[test]
-fn yarn_berry_workspace_dependency_resolves_to_nothing() {
+fn yarn_berry_workspace_dependency_is_local() {
     let roots = [fixture("yarn-berry")];
     let bar = LockedVersions::load(&fixture("yarn-berry/packages/bar/package.json"), &roots)
         .unwrap()
         .unwrap();
-    assert_eq!(bar.version_of("foo", "workspace:*"), None);
+    assert_eq!(bar.version_of("foo", "workspace:*"), Locked::Local);
 }
 
 fn yarn_v1_lockfile(entries: &str) -> String {
@@ -617,7 +623,7 @@ fn yarn_berry_lockfile(entries: &str) -> String {
     )
 }
 
-fn yarn_version(lockfile: &str, name: &str, spec: &str) -> Option<String> {
+fn yarn_version(lockfile: &str, name: &str, spec: &str) -> Locked {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "yarn.lock", lockfile);
     load_in(&dir, "package.json")
@@ -631,18 +637,22 @@ fn yarn_berry_scoped_alias_resolves_by_the_alias_name() {
         "\"@scope/alias@npm:@scope/real@^1.0.0\":\n  version: 1.2.3\n  resolution: \"@scope/real@npm:1.2.3\"\n  languageName: node\n  linkType: hard\n",
     );
     assert_eq!(
-        yarn_version(&lockfile, "@scope/alias", "npm:@scope/real@^1.0.0").as_deref(),
-        Some("1.2.3")
+        yarn_version(&lockfile, "@scope/alias", "npm:@scope/real@^1.0.0"),
+        pinned("1.2.3")
     );
 }
 
 #[test]
-fn yarn_v1_link_and_file_dependencies_resolve_to_nothing() {
+fn yarn_link_and_file_dependencies_are_local() {
     let lockfile = yarn_v1_lockfile(
         "\"dep@link:../dep\":\n  version \"1.0.0\"\n\n\"dep@file:../dep\":\n  version \"1.0.0\"\n",
     );
     for spec in ["link:../dep", "file:../dep"] {
-        assert_eq!(yarn_version(&lockfile, "dep", spec), None, "{spec}");
+        assert_eq!(
+            yarn_version(&lockfile, "dep", spec),
+            Locked::Local,
+            "{spec}"
+        );
     }
 }
 
@@ -654,7 +664,7 @@ fn yarn_lockfile_without_entries_resolves_nothing() {
     ] {
         assert_eq!(
             yarn_version(lockfile, "lodash", "^4.0.0"),
-            None,
+            Locked::Missing,
             "{lockfile}"
         );
     }
@@ -696,7 +706,7 @@ fn pnpm_lock_wins_over_yarn_lock_in_the_same_directory() {
         &yarn_v1_lockfile("lodash@*:\n  version \"1.0.0\"\n"),
     );
     let locked = load_in(&dir, "package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("2.0.0"));
+    assert_eq!(locked.version_of("lodash", "*"), pinned("2.0.0"));
 }
 
 #[test]
@@ -713,7 +723,7 @@ fn yarn_lock_in_a_nearer_directory_wins_over_package_lock_above() {
         &yarn_v1_lockfile("lodash@*:\n  version \"2.0.0\"\n"),
     );
     let locked = load_in(&dir, "a/b/package.json").unwrap();
-    assert_eq!(locked.version_of("lodash", "*").as_deref(), Some("2.0.0"));
+    assert_eq!(locked.version_of("lodash", "*"), pinned("2.0.0"));
 }
 
 #[test]
@@ -725,14 +735,8 @@ fn pnpm_v5_single_project_lockfile_resolves_plain_versions() {
         "lockfileVersion: 5.4\n\nspecifiers:\n  lodash: ^4.17.0\n  typescript: ~5.4.0\n\ndependencies:\n  lodash: 4.17.21\n\ndevDependencies:\n  typescript: 5.4.5\n\npackages:\n\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
     );
     let root = load_in(&dir, "package.json").unwrap();
-    assert_eq!(
-        root.version_of("lodash", "^4.17.0").as_deref(),
-        Some("4.17.21")
-    );
-    assert_eq!(
-        root.version_of("typescript", "~5.4.0").as_deref(),
-        Some("5.4.5")
-    );
+    assert_eq!(root.version_of("lodash", "^4.17.0"), pinned("4.17.21"));
+    assert_eq!(root.version_of("typescript", "~5.4.0"), pinned("5.4.5"));
 }
 
 #[test]
@@ -744,21 +748,12 @@ fn pnpm_v5_importers_resolve_per_importer() {
         "lockfileVersion: 5.4\n\nimporters:\n\n  .:\n    specifiers:\n      lodash: ^4.17.21\n    dependencies:\n      lodash: 4.17.21\n\n  packages/foo:\n    specifiers:\n      bar: workspace:*\n      lodash: ^3.10.1\n      typescript: ~5.4.0\n    dependencies:\n      bar: link:../bar\n      lodash: 3.10.1\n    devDependencies:\n      typescript: 5.4.5\n\npackages:\n\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
     );
     let root = load_in(&dir, "package.json").unwrap();
-    assert_eq!(
-        root.version_of("lodash", "^4.17.21").as_deref(),
-        Some("4.17.21")
-    );
-    assert_eq!(root.version_of("typescript", "~5.4.0"), None);
+    assert_eq!(root.version_of("lodash", "^4.17.21"), pinned("4.17.21"));
+    assert_eq!(root.version_of("typescript", "~5.4.0"), Locked::Missing);
     let foo = load_in(&dir, "packages/foo/package.json").unwrap();
-    assert_eq!(
-        foo.version_of("lodash", "^3.10.1").as_deref(),
-        Some("3.10.1")
-    );
-    assert_eq!(
-        foo.version_of("typescript", "~5.4.0").as_deref(),
-        Some("5.4.5")
-    );
-    assert_eq!(foo.version_of("bar", "workspace:*"), None);
+    assert_eq!(foo.version_of("lodash", "^3.10.1"), pinned("3.10.1"));
+    assert_eq!(foo.version_of("typescript", "~5.4.0"), pinned("5.4.5"));
+    assert_eq!(foo.version_of("bar", "workspace:*"), Locked::Local);
 }
 
 fn pnpm_v5_lockfile(dependencies: &[(&str, &str)]) -> String {
@@ -776,35 +771,23 @@ fn pnpm_v5_lockfile(dependencies: &[(&str, &str)]) -> String {
 #[test]
 fn pnpm_v5_plain_version_drops_the_peer_suffix_and_the_path() {
     let version = |locked: &str| pnpm_version(&pnpm_v5_lockfile(&[("dep", locked)]), "dep");
-    assert_eq!(version("4.17.21").as_deref(), Some("4.17.21"));
-    assert_eq!(version("1.0.0-beta.1").as_deref(), Some("1.0.0-beta.1"));
-    assert_eq!(version("18.2.0_react@18.2.0").as_deref(), Some("18.2.0"));
+    assert_eq!(version("4.17.21"), pinned("4.17.21"));
+    assert_eq!(version("1.0.0-beta.1"), pinned("1.0.0-beta.1"));
+    assert_eq!(version("18.2.0_react@18.2.0"), pinned("18.2.0"));
+    assert_eq!(version("7.22.0_@babel+core@7.22.5"), pinned("7.22.0"));
+    assert_eq!(version("1.0.0_peer@9.9.9+other@8.8.8"), pinned("1.0.0"));
+    assert_eq!(version("1.0.0-beta.1_peer@9.9.9"), pinned("1.0.0-beta.1"));
+    assert_eq!(version("/is-odd/3.0.1"), pinned("3.0.1"));
+    assert_eq!(version("/@scope/real/1.2.3"), pinned("1.2.3"));
+    assert_eq!(version("/@scope/real/1.2.3_react@18.2.0"), pinned("1.2.3"));
+    assert_eq!(version("/real_name/1.2.3"), pinned("1.2.3"));
     assert_eq!(
-        version("7.22.0_@babel+core@7.22.5").as_deref(),
-        Some("7.22.0")
+        version("/@scope/real_name/1.2.3_peer@1.0.0"),
+        pinned("1.2.3")
     );
-    assert_eq!(
-        version("1.0.0_peer@9.9.9+other@8.8.8").as_deref(),
-        Some("1.0.0")
-    );
-    assert_eq!(
-        version("1.0.0-beta.1_peer@9.9.9").as_deref(),
-        Some("1.0.0-beta.1")
-    );
-    assert_eq!(version("/is-odd/3.0.1").as_deref(), Some("3.0.1"));
-    assert_eq!(version("/@scope/real/1.2.3").as_deref(), Some("1.2.3"));
-    assert_eq!(
-        version("/@scope/real/1.2.3_react@18.2.0").as_deref(),
-        Some("1.2.3")
-    );
-    assert_eq!(version("/real_name/1.2.3").as_deref(), Some("1.2.3"));
-    assert_eq!(
-        version("/@scope/real_name/1.2.3_peer@1.0.0").as_deref(),
-        Some("1.2.3")
-    );
-    assert_eq!(version("link:../foo"), None);
-    assert_eq!(version("link:../foo_bar"), None);
-    assert_eq!(version("file:../foo.tgz"), None);
+    assert_eq!(version("link:../foo"), Locked::Local);
+    assert_eq!(version("link:../foo_bar"), Locked::Local);
+    assert_eq!(version("file:../foo.tgz"), Locked::Local);
 }
 
 #[test]
@@ -828,9 +811,13 @@ fn pnpm_v5_dependencies_are_queried_at_their_installed_version() {
     let queries: Vec<String> = dependencies
         .iter()
         .map(|&(name, spec, _)| {
-            package_query(name, spec, locked.version_of(name, spec).as_deref())
-                .unwrap()
-                .to_string()
+            package_query(
+                name,
+                spec,
+                registry_version(locked.version_of(name, spec)).as_deref(),
+            )
+            .unwrap()
+            .to_string()
         })
         .collect();
     assert_eq!(
@@ -855,9 +842,9 @@ fn pnpm_map_entries_keep_the_v6_normalization() {
             "dep",
         )
     };
-    assert_eq!(version("18.2.0(react@18.2.0)").as_deref(), Some("18.2.0"));
-    assert_eq!(version("@scope/real@1.2.3").as_deref(), Some("1.2.3"));
-    assert_eq!(version("@scope/real_name@1.2.3").as_deref(), Some("1.2.3"));
+    assert_eq!(version("18.2.0(react@18.2.0)"), pinned("18.2.0"));
+    assert_eq!(version("@scope/real@1.2.3"), pinned("1.2.3"));
+    assert_eq!(version("@scope/real_name@1.2.3"), pinned("1.2.3"));
 }
 
 #[test]
@@ -865,11 +852,8 @@ fn pnpm_accepts_both_entry_shapes_in_one_lockfile() {
     let lockfile = pnpm_lockfile(
         "    dependencies:\n      plain: 1.0.0\n      detailed:\n        specifier: '*'\n        version: 2.0.0\n",
     );
-    assert_eq!(pnpm_version(&lockfile, "plain").as_deref(), Some("1.0.0"));
-    assert_eq!(
-        pnpm_version(&lockfile, "detailed").as_deref(),
-        Some("2.0.0")
-    );
+    assert_eq!(pnpm_version(&lockfile, "plain"), pinned("1.0.0"));
+    assert_eq!(pnpm_version(&lockfile, "detailed"), pinned("2.0.0"));
 }
 
 #[test]
@@ -889,4 +873,102 @@ fn pnpm_entry_that_is_neither_a_version_nor_a_map_is_an_error() {
         assert_eq!(error.path, lockfile, "{entry}");
         assert!(!error.message.contains('\n'), "{}", error.message);
     }
+}
+
+fn workspace_sibling_dependency(fixture_dir: &str, spec: &str) -> Locked {
+    let roots = [fixture(fixture_dir)];
+    LockedVersions::load(
+        &fixture(&format!("{fixture_dir}/packages/bar/package.json")),
+        &roots,
+    )
+    .unwrap()
+    .unwrap()
+    .version_of("foo", spec)
+}
+
+#[test]
+fn npm_workspace_sibling_with_a_registry_range_is_local() {
+    for spec in ["*", "^1.0.0"] {
+        assert_eq!(
+            workspace_sibling_dependency("npm", spec),
+            Locked::Local,
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn pnpm_workspace_sibling_with_a_registry_range_is_local() {
+    for spec in ["*", "^1.0.0"] {
+        assert_eq!(
+            workspace_sibling_dependency("pnpm", spec),
+            Locked::Local,
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn yarn_berry_workspace_sibling_with_a_registry_range_is_local() {
+    for spec in ["*", "^1.0.0"] {
+        assert_eq!(
+            workspace_sibling_dependency("yarn-berry", spec),
+            Locked::Local,
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn yarn_v1_does_not_list_workspace_packages_so_a_sibling_is_missing() {
+    for spec in ["*", "^1.0.0"] {
+        assert_eq!(
+            workspace_sibling_dependency("yarn-v1", spec),
+            Locked::Missing,
+            "{spec}"
+        );
+    }
+}
+
+#[test]
+fn yarn_berry_descriptor_of_a_workspace_is_local_whatever_its_range() {
+    let lockfile = yarn_berry_lockfile(
+        "\"foo@^1.0.0, foo@workspace:packages/foo\":\n  version: 0.0.0-use.local\n  resolution: \"foo@workspace:packages/foo\"\n  languageName: unknown\n  linkType: soft\n",
+    );
+    assert_eq!(yarn_version(&lockfile, "foo", "^1.0.0"), Locked::Local);
+    assert_eq!(yarn_version(&lockfile, "foo", "npm:^1.0.0"), Locked::Local);
+}
+
+#[test]
+fn yarn_berry_entry_with_the_local_placeholder_version_is_local() {
+    let lockfile = yarn_berry_lockfile(
+        "\"dep@npm:^1.0.0\":\n  version: 0.0.0-use.local\n  resolution: \"dep@portal:../dep::locator=root%40workspace%3A.\"\n  languageName: node\n  linkType: soft\n",
+    );
+    assert_eq!(yarn_version(&lockfile, "dep", "^1.0.0"), Locked::Local);
+}
+
+#[test]
+fn yarn_berry_registry_range_of_a_name_that_is_also_a_workspace_keeps_its_version() {
+    let lockfile = yarn_berry_lockfile(
+        "\"foo@npm:^2.0.0\":\n  version: 2.1.0\n  resolution: \"foo@npm:2.1.0\"\n  languageName: node\n  linkType: hard\n\n\"foo@workspace:packages/foo\":\n  version: 0.0.0-use.local\n  resolution: \"foo@workspace:packages/foo\"\n  languageName: unknown\n  linkType: soft\n",
+    );
+    assert_eq!(yarn_version(&lockfile, "foo", "^2.0.0"), pinned("2.1.0"));
+    assert_eq!(yarn_version(&lockfile, "foo", "^1.0.0"), Locked::Local);
+    assert_eq!(yarn_version(&lockfile, "other", "^1.0.0"), Locked::Missing);
+}
+
+#[test]
+fn npm_link_hides_the_registry_range_of_a_workspace_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package-lock.json",
+        r#"{ "lockfileVersion": 3, "packages": {
+            "": {},
+            "node_modules/foo": { "resolved": "packages/foo", "link": true }
+        } }"#,
+    );
+    let locked = load_in(&dir, "package.json").unwrap();
+    assert_eq!(locked.version_of("foo", "^1.0.0"), Locked::Local);
+    assert_eq!(locked.version_of("bar", "^1.0.0"), Locked::Missing);
 }

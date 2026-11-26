@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use super::{ParseError, VersionSource};
+use super::{Locked, ParseError, VersionSource};
 
 /// The part of a `package-lock.json` this crate reads. A lockfile without a
 /// `packages` section (lockfileVersion 1) parses but resolves nothing.
@@ -39,14 +39,18 @@ pub(super) fn parse(contents: &str, importer: &str) -> Result<Box<dyn VersionSou
 }
 
 impl VersionSource for NpmLockfile {
-    fn version_of(&self, name: &str, _spec: &str) -> Option<String> {
-        let entry = self
+    fn version_of(&self, name: &str, _spec: &str) -> Locked {
+        let Some(entry) = self
             .candidate_keys(name)
-            .find_map(|key| self.packages.get(&key))?;
-        if entry.link {
-            return None;
+            .find_map(|key| self.packages.get(&key))
+        else {
+            return Locked::Missing;
+        };
+        match (&entry.version, entry.link) {
+            (_, true) => Locked::Local,
+            (Some(version), false) => Locked::Version(version.clone()),
+            (None, false) => Locked::Missing,
         }
-        entry.version.clone()
     }
 }
 

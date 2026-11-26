@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 /// What a lockfile format must answer once its file has been read.
 trait VersionSource: fmt::Debug + Send + Sync {
-    /// The version locked for the dependency `name` with range `spec` of the
-    /// package.json this source was parsed for.
-    fn version_of(&self, name: &str, spec: &str) -> Option<String>;
+    /// What the lockfile says about the dependency `name` with range `spec` of
+    /// the package.json this source was parsed for.
+    fn version_of(&self, name: &str, spec: &str) -> Locked;
 }
 
 /// Parses the contents of a lockfile for the package.json in directory
@@ -91,6 +91,20 @@ const FORMATS: &[LockfileFormat] = &[
     },
 ];
 
+/// What a lockfile says about one dependency of a package.json.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Locked {
+    /// Installed from the registry at this exact version.
+    Version(String),
+    /// Not installed from the registry: a sibling workspace package or a
+    /// `link:` or `file:` dependency. There is no published package to
+    /// measure, whatever range the package.json gives it.
+    Local,
+    /// The lockfile does not pin the dependency: it has no entry for it, or
+    /// the entry has no version.
+    Missing,
+}
+
 /// A lockfile that exists but cannot be used: unreadable or corrupt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockfileError {
@@ -138,15 +152,19 @@ impl LockedVersions {
     /// ```
     /// use std::path::Path;
     ///
-    /// use bundle_size_core::LockedVersions;
+    /// use bundle_size_core::{Locked, LockedVersions};
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/npm");
     /// let locked = LockedVersions::load(&workspace.join("package.json"), &[workspace.clone()])?
     ///     .ok_or("the fixture has a lockfile")?;
     ///
-    /// assert_eq!(locked.version_of("lodash", "^4.17.21").as_deref(), Some("4.18.1"));
-    /// assert_eq!(locked.version_of("not-installed", "^1.0.0"), None);
+    /// assert_eq!(
+    ///     locked.version_of("lodash", "^4.17.21"),
+    ///     Locked::Version("4.18.1".into())
+    /// );
+    /// assert_eq!(locked.version_of("foo", "*"), Locked::Local);
+    /// assert_eq!(locked.version_of("not-installed", "^1.0.0"), Locked::Missing);
     /// # Ok(())
     /// # }
     /// ```
@@ -171,14 +189,21 @@ impl LockedVersions {
         Ok(None)
     }
 
-    /// The version the lockfile pins for a dependency, or `None` when it does
-    /// not pin one: the dependency is not in the lockfile, or it is a local
-    /// link rather than an installed package.
+    /// What the lockfile says about a dependency: the registry version it
+    /// pins ([`Locked::Version`]), that it is a local link ([`Locked::Local`]),
+    /// or that it does not pin it ([`Locked::Missing`]).
+    ///
+    /// A sibling workspace package referenced with a registry-style range
+    /// (`"*"`, `"^1.0.0"`) is local when the lockfile records the link: npm
+    /// (`link: true`), pnpm (`link:` and `file:` versions) and yarn Berry
+    /// (`workspace:` resolutions and the `0.0.0-use.local` placeholder). Yarn
+    /// classic does not list workspace packages in `yarn.lock`, so there such a
+    /// dependency is [`Locked::Missing`].
     ///
     /// `name` is the key in the package.json: for an alias, the alias name.
     /// `spec` is the dependency's range as written there.
     #[must_use]
-    pub fn version_of(&self, name: &str, spec: &str) -> Option<String> {
+    pub fn version_of(&self, name: &str, spec: &str) -> Locked {
         self.source.version_of(name, spec)
     }
 }

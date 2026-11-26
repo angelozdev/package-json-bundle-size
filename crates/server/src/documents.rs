@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bundle_size_core::{
-    DependencyEntry, LockedVersions, PackageQuery, dependency_entries, package_query,
+    DependencyEntry, Locked, LockedVersions, PackageQuery, dependency_entries, package_query,
     parse_dependency_entries,
 };
 use tower_lsp_server::ls_types::Uri;
@@ -54,7 +54,9 @@ struct Document {
 impl Document {
     /// Recomputes the queries from `text`, measuring the locked version of each
     /// dependency when `locked` has one that satisfies its range and the
-    /// minimum of its range otherwise.
+    /// minimum of its range otherwise. A dependency that `locked` says is
+    /// local (a workspace sibling, a link) gets no query: it is not a
+    /// published package, whatever its range says.
     /// Text that is not valid JSON (an autosave mid-keystroke) keeps the
     /// previous queries, so hints come back with the next valid edit instead
     /// of the next save.
@@ -64,7 +66,11 @@ impl Document {
         };
         let mut queries: HashMap<String, HashMap<String, PackageQuery>> = HashMap::new();
         for DependencyEntry { name, spec, .. } in entries {
-            let locked_version = locked.and_then(|locked| locked.version_of(&name, &spec));
+            let locked_version = match locked.map(|locked| locked.version_of(&name, &spec)) {
+                Some(Locked::Local) => continue,
+                Some(Locked::Version(version)) => Some(version),
+                Some(Locked::Missing) | None => None,
+            };
             if let Some(query) = package_query(&name, &spec, locked_version.as_deref()) {
                 queries.entry(name).or_default().insert(spec, query);
             }

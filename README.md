@@ -70,6 +70,8 @@ A lockfile that cannot be read is noted in the server log and the ranges are use
 
 Dependencies that do not point at the npm registry get no hint and no request: `workspace:`, `file:`, `link:` and any other `scheme:` specifier except the `npm:` alias, git URLs and `github:`-style shorthands, `user/repo` shorthands, URLs and local paths, and `.tgz`, `.tar.gz` and `.tar` archives. Entries whose value is not a string are ignored, and so is any section other than the four above.
 
+A dependency that your lockfile records as a local link is skipped too, even when `package.json` gives it an ordinary registry range such as `"*"` or `"^1.0.0"`, as npm and yarn workspaces allow for a sibling workspace package. That covers `link: true` entries in `package-lock.json`, `link:` and `file:` versions in `pnpm-lock.yaml`, and workspace entries in a yarn Berry `yarn.lock`. Spotting these links needs a lockfile that records them: without one, or with a classic (v1) `yarn.lock`, which does not list workspace packages, a sibling workspace package referenced with a registry range is measured like any published package of that name.
+
 ## Network use and cache
 
 Sizes come from the bundlephobia.com API (`/api/size`). The server sends at most 4 requests at a time and at most 100 per 5 minutes. If bundlephobia answers `429`, or `503` with a `Retry-After` header in seconds, new requests wait for the time it asks (one minute for a `429` without the header).
@@ -83,7 +85,7 @@ When the extension starts the server, the cache lives inside the extension's wor
 
 ## Privacy
 
-To measure a dependency, the server sends its **name and version** to `bundlephobia.com`, as in `https://bundlephobia.com/api/size?package=lodash@4.17.21`. This includes the names of private and scoped packages, and of workspace packages referenced with an ordinary range such as `"*"`: bundlephobia cannot measure them, but the name still leaves your machine. Nothing else from your project is sent: no file contents, no file paths, no lockfile data. Dependencies that are skipped (see above) are never sent. The requests identify themselves with the user agent `package-json-bundle-size-lsp/<version>`.
+To measure a dependency, the server sends its **name and version** to `bundlephobia.com`, as in `https://bundlephobia.com/api/size?package=lodash@4.17.21`. This includes the names of private and scoped packages, and of workspace packages that the server cannot tell are local (see "What is skipped"), for example a sibling referenced with an ordinary range such as `"*"` in a project with a classic `yarn.lock` or no lockfile: bundlephobia cannot measure them, but the name still leaves your machine. Nothing else from your project is sent: no file contents, no file paths, no lockfile data. Dependencies that are skipped (see above) are never sent. The requests identify themselves with the user agent `package-json-bundle-size-lsp/<version>`.
 
 The only other network request is the one-time download of the server from GitHub Releases, when it is not already on your `PATH`. Keep all of this in mind for projects whose private package names are confidential.
 

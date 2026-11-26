@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use super::{ParseError, VersionSource};
+use super::{Locked, ParseError, VersionSource};
 
 const ROOT_IMPORTER: &str = ".";
 const LOCAL_PREFIXES: [&str; 2] = ["link:", "file:"];
@@ -79,8 +79,8 @@ struct Importer {
 ///
 /// The two shapes also differ in how the version is written, so each has its
 /// own normalization: the plain string is always lockfileVersion 5 syntax (see
-/// [`installed_version_v5`]) and the map is the newer one (see
-/// [`installed_version`]). The experimental `5.x-inlineSpecifiers` format is
+/// [`resolve_version_v5`]) and the map is the newer one (see
+/// [`resolve_version`]). The experimental `5.x-inlineSpecifiers` format is
 /// the exception: it records maps with lockfileVersion 5 version syntax, which
 /// is not specially handled.
 #[derive(Debug, Deserialize)]
@@ -91,10 +91,13 @@ enum Resolution {
 }
 
 impl Resolution {
-    fn installed_version(&self) -> Option<String> {
+    fn locked(&self) -> Locked {
         match self {
-            Resolution::Version(locked) => installed_version_v5(locked),
-            Resolution::Detailed { version } => installed_version(version.as_deref()?),
+            Resolution::Version(locked) => resolve_version_v5(locked),
+            Resolution::Detailed {
+                version: Some(locked),
+            } => resolve_version(locked),
+            Resolution::Detailed { version: None } => Locked::Missing,
         }
     }
 }
@@ -125,34 +128,35 @@ pub(super) fn parse(contents: &str, importer: &str) -> Result<Box<dyn VersionSou
 }
 
 impl VersionSource for PnpmLockfile {
-    fn version_of(&self, name: &str, _spec: &str) -> Option<String> {
+    fn version_of(&self, name: &str, _spec: &str) -> Locked {
         let importer = &self.importer;
-        let resolution = [
+        [
             &importer.dependencies,
             &importer.dev_dependencies,
             &importer.optional_dependencies,
         ]
         .into_iter()
-        .find_map(|dependencies| dependencies.get(name))?;
-        resolution.installed_version()
+        .find_map(|dependencies| dependencies.get(name))
+        .map_or(Locked::Missing, Resolution::locked)
     }
 }
 
-/// The registry version in a `version` value of the lockfile: without the peer
-/// suffix (`18.2.0(react@18.2.0)`) and, for an alias, without the real package
-/// name (`is-odd@3.0.1`). `None` for a local `link:` or `file:` dependency.
-fn installed_version(locked: &str) -> Option<String> {
+/// What a `version` value of the lockfile stands for: the registry version
+/// without the peer suffix (`18.2.0(react@18.2.0)`) and, for an alias, without
+/// the real package name (`is-odd@3.0.1`); [`Locked::Local`] for a `link:` or
+/// `file:` dependency.
+fn resolve_version(locked: &str) -> Locked {
     let without_peers = locked
         .split_once('(')
         .map_or(locked, |(version, _)| version);
     if is_local(without_peers) {
-        return None;
+        return Locked::Local;
     }
     let version = match without_peers.rsplit_once('@') {
         Some((name, version)) if !name.is_empty() => version,
         _ => without_peers,
     };
-    non_empty(version)
+    registry_version(version)
 }
 
 /// The registry version in the plain-string value of a lockfileVersion 5
@@ -162,10 +166,10 @@ fn installed_version(locked: &str) -> Option<String> {
 /// alias, as the dependency path of the real package, `/is-odd/3.0.1` or
 /// `/@scope/real/1.2.3`, with the same peer suffix after the version. A semver
 /// version never contains `_`, so everything from the first `_` after the last
-/// `/` is dropped. `None` for a local `link:` or `file:` dependency.
-fn installed_version_v5(locked: &str) -> Option<String> {
+/// `/` is dropped. [`Locked::Local`] for a `link:` or `file:` dependency.
+fn resolve_version_v5(locked: &str) -> Locked {
     if is_local(locked) {
-        return None;
+        return Locked::Local;
     }
     let after_path = locked
         .rsplit_once('/')
@@ -173,7 +177,7 @@ fn installed_version_v5(locked: &str) -> Option<String> {
     let version = after_path
         .split_once('_')
         .map_or(after_path, |(version, _)| version);
-    non_empty(version)
+    registry_version(version)
 }
 
 fn is_local(locked: &str) -> bool {
@@ -182,6 +186,10 @@ fn is_local(locked: &str) -> bool {
         .any(|prefix| locked.starts_with(prefix))
 }
 
-fn non_empty(version: &str) -> Option<String> {
-    (!version.is_empty()).then(|| version.to_owned())
+fn registry_version(version: &str) -> Locked {
+    if version.is_empty() {
+        Locked::Missing
+    } else {
+        Locked::Version(version.to_owned())
+    }
 }

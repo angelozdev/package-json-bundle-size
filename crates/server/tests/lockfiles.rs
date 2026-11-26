@@ -7,8 +7,12 @@
 
 mod support;
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use support::{ClientRoots, FakeApi, Hint, TestProject, TestServer};
+use wiremock::matchers::{method, path, query_param};
+use wiremock::{Mock, ResponseTemplate};
 
 const LODASH_DEPENDENCY: &str = "{\n  \"dependencies\": {\n    \"lodash\": \"^4.17.21\"\n  }\n}\n";
 const OLD_LODASH_DEPENDENCY: &str =
@@ -264,5 +268,45 @@ async fn uses_version_from_yarn_lock() {
         vec![hint(2, 24, "1 kB")]
     );
     assert_eq!(api.requested().await, vec!["lodash@4.18.1"]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn workspace_dependency_linked_in_the_lockfile_gets_no_request_and_no_hint() {
+    const SIZE_DELAY: Duration = Duration::from_millis(300);
+    let api = FakeApi::empty().await;
+    for (package, delay) in [("foo", Duration::ZERO), ("lodash@4.17.21", SIZE_DELAY)] {
+        Mock::given(method("GET"))
+            .and(path("/api/size"))
+            .and(query_param("package", package))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "gzip": 1000 }))
+                    .set_delay(delay),
+            )
+            .mount(&api.server)
+            .await;
+    }
+    let project = TestProject::new();
+    let pkg = project.write(
+        "packages/bar/package.json",
+        "{\n  \"dependencies\": {\n    \"foo\": \"*\",\n    \"lodash\": \"^4.17.21\"\n  }\n}\n",
+    );
+    project.write(
+        "package-lock.json",
+        &json!({ "lockfileVersion": 3, "packages": {
+            "": {},
+            "node_modules/foo": { "resolved": "packages/foo", "link": true },
+        } })
+        .to_string(),
+    );
+    let mut server = TestServer::start(&api.uri(), project.root()).await;
+    server.open(&pkg).await;
+
+    assert_eq!(
+        server.wait_for_hints(&pkg, 1).await,
+        vec![hint(3, 24, "1 kB")]
+    );
+    assert_eq!(api.requested().await, vec!["lodash@4.17.21"]);
     server.shutdown().await;
 }
