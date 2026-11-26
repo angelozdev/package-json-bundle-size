@@ -9,6 +9,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use package_json_bundle_size_lsp::Config;
 use serde_json::{Value, json};
@@ -281,9 +282,9 @@ async fn unusable_cache_dir_is_logged_and_hints_still_show() {
 }
 
 #[tokio::test]
-async fn refreshes_are_coalesced_when_many_sizes_arrive_together() {
+async fn sizes_that_arrive_during_a_refresh_share_one_follow_up_refresh() {
     const DEPENDENCIES: usize = 20;
-    const MAX_REFRESHES: usize = 5;
+    const REFRESH_REPLY_DELAY: Duration = Duration::from_secs(1);
     let names: Vec<String> = (0..DEPENDENCIES)
         .map(|index| format!("dep{index}"))
         .collect();
@@ -299,17 +300,19 @@ async fn refreshes_are_coalesced_when_many_sizes_arrive_together() {
     let cache = TempDir::new().unwrap();
     open_and_wait_for_hints(&api, &project, cache.path(), &pkg, DEPENDENCIES).await;
 
-    let mut server = TestServer::start_with_cache(&api.uri(), project.root(), cache.path()).await;
+    let mut server = TestServer::start_with_cache_and_slow_refresh_replies(
+        &api.uri(),
+        project.root(),
+        cache.path(),
+        REFRESH_REPLY_DELAY,
+    )
+    .await;
     server.open(&pkg).await;
     server.wait_for_hints(&pkg, DEPENDENCIES).await;
-    server.wait_for_refresh(1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    server.wait_for_refresh(2).await;
+    tokio::time::sleep(REFRESH_REPLY_DELAY + REFRESH_REPLY_DELAY / 2).await;
 
     assert_eq!(api.requested().await.len(), DEPENDENCIES);
-    assert!(
-        server.refresh_requests() <= MAX_REFRESHES,
-        "{} refresh requests for {DEPENDENCIES} sizes",
-        server.refresh_requests()
-    );
+    assert_eq!(server.refresh_requests(), 2);
     server.shutdown().await;
 }

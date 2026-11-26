@@ -294,6 +294,23 @@ impl TestServer {
         .await
     }
 
+    /// Like [`TestServer::start_with_cache`], with the client taking
+    /// `reply_delay` to answer each `workspace/inlayHint/refresh` request.
+    pub(crate) async fn start_with_cache_and_slow_refresh_replies(
+        api_url: &str,
+        workspace_root: &Path,
+        cache_dir: &Path,
+        reply_delay: Duration,
+    ) -> TestServer {
+        TestServer::launch(
+            api_url,
+            ClientRoots::WorkspaceFolder(workspace_root),
+            cache_dir,
+            reply_delay,
+        )
+        .await
+    }
+
     async fn launch(
         api_url: &str,
         roots: ClientRoots<'_>,
